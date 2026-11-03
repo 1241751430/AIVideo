@@ -30,7 +30,9 @@
 
 **推荐：Docker + Docker Compose**（宿主机无需安装 Node.js / Python / ffmpeg）。`./aivideo` 启动脚本会优先使用 Docker；如果必须强制 Docker，可加 `AIVIDEO_MODE=docker`。
 
-备选宿主机直跑：Node.js 20+ · pnpm 10+ · Python 3.10+ · ffmpeg/ffprobe
+备选宿主机直跑：Node.js 20.19+（推荐 22.12+）· pnpm 10+ · Python 3.10+ · ffmpeg/ffprobe
+
+> 前端工具链（Vite 8 / Vitest 4）要求 Node.js `^20.19.0` 或 `>=22.12.0`；低于 20.19 会在安装依赖或跑测试时直接报错。
 
 > 没有 `ffmpeg` 也能生成文案、分镜、字幕等中间产物，但无法导出最终视频。
 > 视频渲染命令会在开始前预检这些依赖；如果缺失，可以使用 Docker，或添加 `--dry-run` 仅生成文案和分镜。
@@ -191,7 +193,7 @@ docker compose run --rm aivideo generate --brief "主题：夏季防晒喷雾；
 <details>
 <summary>方式二：宿主机直跑</summary>
 
-确保已安装 Node.js 20+、pnpm、Python 3、ffmpeg，然后：
+确保已安装 Node.js 20.19+（推荐 22.12+）、pnpm、Python 3、ffmpeg，然后：
 
 ```bash
 ./aivideo create

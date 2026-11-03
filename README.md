@@ -30,7 +30,9 @@ Non-interactive example:
 
 **Recommended: Docker + Docker Compose** (no host-level Node.js / Python / ffmpeg needed). The `./aivideo` launcher prefers Docker automatically; set `AIVIDEO_MODE=docker` to force Docker.
 
-Alternative host-level: Node.js 20+ · pnpm 10+ · Python 3.10+ · ffmpeg/ffprobe
+Alternative host-level: Node.js 20.19+ (22.12+ recommended) · pnpm 10+ · Python 3.10+ · ffmpeg/ffprobe
+
+> The frontend toolchain (Vite 8 / Vitest 4) requires Node.js `^20.19.0` or `>=22.12.0`; anything older fails during install or when running tests.
 
 > Without `ffmpeg` you can still generate scripts, storyboards, and subtitles, but cannot export the final video.
 > Video commands preflight these binaries before rendering. If they are missing, use Docker or add `--dry-run` to generate only scripts and storyboards.
@@ -208,7 +210,7 @@ The launcher auto-builds on first run or when Docker files change. After the fir
 <details>
 <summary>Option 2: Host-level</summary>
 
-Ensure Node.js 20+, pnpm, Python 3, and ffmpeg are installed, then:
+Ensure Node.js 20.19+ (22.12+ recommended), pnpm, Python 3, and ffmpeg are installed, then:
 
 ```bash
 ./aivideo create

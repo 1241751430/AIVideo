@@ -6,13 +6,15 @@
  * @see https://github.com/1241751430/AIVideo.git
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ImagePlus, Music, Sparkles, X } from "lucide-react";
+import { Music, Sparkles, X } from "lucide-react";
 import type { SkillCard, SummaryResponse } from "@aivideo/shared";
-import { MAX_BGM_BYTES, MAX_INPUT_IMAGES, MAX_INPUT_IMAGE_BYTES } from "@aivideo/shared";
 import { api, type UploadProgress } from "../api";
 import { uploadRefImages, type UploadBatchProgress } from "../upload";
 import { useToast } from "../hooks/useToasts";
+import { BGM_HINT, MAX_BGM_SIZE, MAX_REF_BYTES, MAX_REFS, checkBgmFile, filterRefFiles, formatDuration, formatMb, pickSignature, resumePrefixLength, type PendingUpload, type RefPick } from "../create/createUpload";
+import { KEY_LABELS, parseBriefPreview } from "../create/briefPreview";
 import Chip from "./Chip";
+import RefDropzone from "./RefDropzone";
 
 /** CreateCard 组件入参。 */
 interface Props {
@@ -46,138 +48,6 @@ const LANGUAGES: Array<{ value: string; label: string }> = [
 /** 时长预设。 */
 const DUR_PRESETS = [15, 30, 45, 60, 90];
 
-/** 本地镜像 core BRIEF_KEY_MAP 的常见拼写 → 规范键。 */
-const BRIEF_KEY_ALIASES: Record<string, string> = {
-  theme: "theme",
-  topic: "theme",
-  title: "theme",
-  "主题": "theme",
-  "标题": "theme",
-  content: "content",
-  brief: "content",
-  description: "content",
-  "内容": "content",
-  "主要内容": "content",
-  mode: "mode",
-  "模式": "mode",
-  "输出模式": "mode",
-  skill: "skill",
-  "模板": "skill",
-  "风格模板": "skill",
-  aspect: "aspect",
-  ratio: "aspect",
-  aspectratio: "aspect",
-  "比例": "aspect",
-  "视频比例": "aspect",
-  duration: "duration",
-  length: "duration",
-  "时长": "duration",
-  "视频时长": "duration",
-  language: "language",
-  lang: "language",
-  "语言": "language",
-  platform: "platform",
-  "平台": "platform",
-  profile: "profile",
-  provider: "profile",
-  providerprofile: "profile",
-  "模型配置": "profile",
-  "配置档": "profile",
-  image: "images",
-  images: "images",
-  "图片": "images",
-  "参考图片": "images",
-  dialogue: "dialogue",
-  lines: "dialogue",
-  "台词": "dialogue",
-  "对白": "dialogue",
-  "脚本台词": "dialogue",
-  bgm: "bgm",
-  music: "bgm",
-  "音乐": "bgm",
-  "背景音乐": "bgm"
-};
-
-/**
- * 台词块的起始标记：与 core 的 `DIALOGUE_BLOCK_PATTERN` 同口径。台词的值是**整段原文**而不是「一段键值对」——
- * 它带分号、换行，正是 brief 的分段符，后台是整块摄取的，前端预览也必须同样先整块摘走，
- * 否则用户在这里看到的预览是一地碎句，还以为自己写错了。
- */
-const DIALOGUE_BLOCK_PATTERN = /^[ \t]*(?:台词|对白|脚本台词|dialogue)[ \t]*[:：]/im;
-
-const KEY_LABELS: Record<string, string> = {
-  theme: "主题",
-  content: "内容",
-  mode: "模式",
-  skill: "模板",
-  aspect: "比例",
-  duration: "时长",
-  language: "语言",
-  platform: "平台",
-  profile: "配置",
-  images: "参考图",
-  dialogue: "台词",
-  bgm: "背景音乐"
-};
-
-/**
- * @author zhangbaohong  @date 2026-10-08  @see https://github.com/1241751430/AIVideo.git
- * 功能：前端镜像解析 brief 的「键：值」分段，仅用于预览展示（最终以后端解析为准）。
- * 台词块整段取走到文本末尾（与 core 的 `extractDialogueBlock` 一致），否则它的分号/换行会被切成碎句。
- * @param text brief 原文
- */
-function parseBriefPreview(text: string): Array<{ key: string; value: string }> {
-  const out: Array<{ key: string; value: string }> = [];
-  const dialogueMatch = DIALOGUE_BLOCK_PATTERN.exec(text);
-  const head = dialogueMatch ? text.slice(0, dialogueMatch.index) : text;
-  const dialogue = dialogueMatch ? text.slice(dialogueMatch.index + dialogueMatch[0].length).trim() : "";
-  for (const seg of head.split(/[;\n；]+/)) {
-    const match = seg.trim().match(/^([^:：]{1,16})\s*[:：]\s*(.+)$/);
-    if (!match) {
-      continue;
-    }
-    const rawKey = (match[1] ?? "").trim().toLowerCase();
-    const value = (match[2] ?? "").trim();
-    const canonical = BRIEF_KEY_ALIASES[rawKey];
-    if (canonical && value) {
-      out.push({ key: canonical, value });
-    }
-  }
-  if (dialogue) {
-    out.push({ key: "dialogue", value: dialogue });
-  }
-  return out.slice(0, 8);
-}
-
-/** 参考图待选项：保留原始 File 用于分片上传，缩略预览走 object URL（不进内存里的 base64 大字符串）。 */
-interface RefPick {
-  name: string;
-  file: File;
-  previewUrl: string;
-}
-
-/**
- * 选图阶段的快速预校验上限：直接引 @aivideo/shared 的常量，与服务端落盘校验、core 的生成前校验同源，
- * 不再在前端抄一份数字（抄一份的下场是某天上限调了、前端还在按老数字放行或误拦）。
- */
-const MAX_REFS = MAX_INPUT_IMAGES;
-const MAX_REF_BYTES = MAX_INPUT_IMAGE_BYTES;
-
-/** 上传区的说明文案：数字直接由常量拼出来，改上限时文案不会忘记同步。 */
-const REF_HINT = `参考图（可选）：点击或拖入 png/jpeg/webp，单张 ≤${MAX_REF_BYTES / (1024 * 1024)}MB、最多 ${MAX_REFS} 张`;
-
-/** 背景音乐上限：与 PUT /api/uploads/:id/bgm 的服务端限流同源。 */
-const MAX_BGM_SIZE = MAX_BGM_BYTES;
-
-/** 选曲可接受的 MIME：服务端最终以文件头魔数判定，这里只做「明显不是音频」的前置拦截。 */
-const BGM_TYPES = ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/aac", "audio/mp4", "audio/x-m4a", "audio/ogg"];
-
-/**
- * 选曲提示：只说当前真做得到的事。没选曲子时，流水线会按脚本的 bgmStyle 去本地素材库找，
- * 找到就配上、找不到就明说「本片无 BGM」——不会编一首出来，所以这里不能承诺「不选也会有音乐」。
- */
-const BGM_HINT = `背景音乐（可选）：mp3/wav/aac/m4a/ogg，单首 ≤${MAX_BGM_SIZE / (1024 * 1024)}MB；不选则按脚本 BGM 风格从本地曲库匹配`;
-
 /** 选曲状态：上传成功的曲子记下会话 id（创建任务时只带它）与展示用的元信息。 */
 interface BgmPick {
   uploadId: string;
@@ -185,72 +55,6 @@ interface BgmPick {
   bytes: number;
   /** 服务端 ffprobe 探到的时长；本机没装 ffprobe 时为 null，界面就不显示时长而不是编一个。 */
   durationSeconds: number | null;
-}
-
-/** 上传失败后保留的会话：主按钮据此变成「继续上传」，从服务端已落定的那张之后接着传。 */
-interface PendingUpload {
-  uploadId: string;
-  /** 逐张指纹（有序）：前缀一致就说明已传的那几张序号没变，能直接续传；删、换、调序都会让前缀失配。 */
-  signatures: string[];
-  /** 上次中断时服务端已落定的张数，仅用于文案；真值每次都以 GET 会话为准。 */
-  done: number;
-  /** 建会话时服务端给的上限：续传时不必再问一遍（会话本身记着它当时的上限）。 */
-  maxImages: number;
-  maxBytes: number;
-}
-
-/**
- * @author zhangbaohong  @date 2026-10-30  @see https://github.com/1241751430/AIVideo.git
- * 功能：单张参考图的指纹：名称 + 字节数 + 修改时间，足以分辨「同一张」与「换了一张同名的」。
- * @param pick 参考图待选项
- * @returns 指纹
- */
-function pickSignature(pick: RefPick): string {
-  return `${pick.name}:${pick.file.size}:${pick.file.lastModified}`;
-}
-
-/**
- * @author zhangbaohong  @date 2026-10-30  @see https://github.com/1241751430/AIVideo.git
- * 功能：判断旧会话还能不能续：旧的逐张指纹必须是当前选图的**前缀**。
- * 服务端按序号落盘，只有「前面几张没动过」才能把旧序号当断点用；中间删一张会让后面全体错位，只能重新开。
- * @param previous 旧会话的逐张指纹
- * @param current 当前选图的逐张指纹
- * @returns 可续时返回可复用的张数，否则返回 0
- */
-function resumePrefixLength(previous: string[], current: string[]): number {
-  if (previous.length === 0 || previous.length > current.length) {
-    return 0;
-  }
-  for (const [index, signature] of previous.entries()) {
-    if (current[index] !== signature) {
-      return 0;
-    }
-  }
-  return previous.length;
-}
-
-/**
- * @author zhangbaohong  @date 2026-10-30  @see https://github.com/1241751430/AIVideo.git
- * 功能：把字节数折成一位小数的 MB 文案；上传进度写成「12.4 / 84.0 MB」比裸字节数好读一个量级。
- * @param bytes 字节数
- * @returns MB 文案
- */
-function formatMb(bytes: number): string {
-  return (bytes / (1024 * 1024)).toFixed(1);
-}
-
-/**
- * @author zhangbaohong  @date 2026-10-30  @see https://github.com/1241751430/AIVideo.git
- * 功能：把秒数折成 m:ss 文案；null 表示服务端没能探测（本机没装 ffprobe），返回 null 让调用方整段不渲染。
- * @param seconds 时长秒数
- * @returns m:ss 文案或 null
- */
-function formatDuration(seconds: number | null): string | null {
-  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
-    return null;
-  }
-  const total = Math.round(seconds);
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
 /**
@@ -369,30 +173,30 @@ export default function CreateCard({ summary, skills, onCreated }: Props) {
   };
 
   const addRefFiles = (files: File[]): void => {
-    const okTypes = ["image/png", "image/jpeg", "image/webp"];
-    const remaining = MAX_REFS - refPicks.length;
-    if (remaining <= 0) {
+    if (refPicks.length >= MAX_REFS) {
+      // 名额已满时 filterRefFiles 会把整批算成溢出，那句「仅接收前 0 张」不如直说上限。
       toast.error(`参考图最多 ${MAX_REFS} 张`);
       return;
     }
-    const accepted: RefPick[] = [];
-    for (const file of files.slice(0, remaining)) {
-      if (!okTypes.includes(file.type)) {
-        toast.error(`「${file.name}」不是支持的图片格式（png/jpeg/webp）`);
-        continue;
-      }
-      if (file.size > MAX_REF_BYTES) {
-        toast.error(`「${file.name}」超过 ${MAX_REF_BYTES / (1024 * 1024)}MB 上限`);
-        continue;
-      }
-      accepted.push({ name: file.name, file, previewUrl: URL.createObjectURL(file) });
+    const { accepted, rejected, overflow } = filterRefFiles(files, refPicks.length);
+    for (const item of rejected) {
+      toast.error(
+        item.reason === "type"
+          ? `「${item.name}」不是支持的图片格式（png/jpeg/webp）`
+          : `「${item.name}」超过 ${MAX_REF_BYTES / (1024 * 1024)}MB 上限`
+      );
     }
-    if (files.length > remaining) {
-      toast.error(`超出数量上限，仅接收前 ${remaining} 张`);
+    if (overflow > 0) {
+      toast.error(`超出数量上限，仅接收前 ${Math.max(0, MAX_REFS - refPicks.length)} 张`);
     }
-    if (accepted.length > 0) {
-      setRefPicks((prev) => [...prev, ...accepted]);
+    if (accepted.length === 0) {
+      return;
     }
+    // object URL 由调用方建：纯函数里产生需要回收的副作用，测试和调用方都得替它擦屁股。
+    setRefPicks((prev) => [
+      ...prev,
+      ...accepted.map((file) => ({ name: file.name, file, previewUrl: URL.createObjectURL(file) }))
+    ]);
   };
 
   /**
@@ -423,15 +227,13 @@ export default function CreateCard({ summary, skills, onCreated }: Props) {
     if (bgmPhase === "uploading") {
       return;
     }
-    if (!BGM_TYPES.includes(file.type)) {
-      // 只做前置拦截：某些系统给 m4a/ogg 的 MIME 并不标准，真正的判据在服务端（文件头魔数）。
-      const byExt = /\.(mp3|wav|aac|m4a|ogg)$/i.test(file.name);
-      if (!byExt) {
-        setBgmError(`「${file.name}」不是支持的音频格式（mp3/wav/aac/m4a/ogg）`);
-        return;
-      }
+    // 只做前置拦截：某些系统给 m4a/ogg 的 MIME 并不标准，真正的判据在服务端（文件头魔数）。
+    const rejected = checkBgmFile(file);
+    if (rejected === "type") {
+      setBgmError(`「${file.name}」不是支持的音频格式（mp3/wav/aac/m4a/ogg）`);
+      return;
     }
-    if (file.size > MAX_BGM_SIZE) {
+    if (rejected === "size") {
       setBgmError(`「${file.name}」超过 ${MAX_BGM_SIZE / (1024 * 1024)}MB 上限`);
       return;
     }
@@ -659,95 +461,18 @@ export default function CreateCard({ summary, skills, onCreated }: Props) {
             ))}
           </div>
         )}
-        <div
-          className={`ref-dropzone${dragOver ? " over" : ""}${busy ? " busy" : ""}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            if (!busy) {
-              setDragOver(true);
-            }
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            if (!busy) {
-              addRefFiles(Array.from(e.dataTransfer.files));
-            }
-          }}
-        >
-          <label className="ref-drop-label">
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              multiple
-              disabled={busy}
-              onChange={(e) => {
-                if (e.target.files) {
-                  addRefFiles(Array.from(e.target.files));
-                }
-                e.target.value = "";
-              }}
-            />
-            <ImagePlus size={15} aria-hidden="true" />
-            {REF_HINT}
-          </label>
-          {refPicks.length > 0 && (
-            <div className="ref-picks">
-              {refPicks.map((pick, index) => (
-                <span className="ref-pick" key={`${pick.name}-${pick.previewUrl}`}>
-                  <img src={pick.previewUrl} alt={pick.name} />
-                  <button
-                    type="button"
-                    className="icon-btn ref-remove"
-                    aria-label={`移除 ${pick.name}`}
-                    disabled={busy}
-                    onClick={() => removeRef(index)}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-          {uploadProgress && (phase === "uploading" || uploadProgress.done > 0) && (
-            <div className="upload-meter">
-              <div className="upload-meter-head">
-                <span className="upload-meter-note">
-                  {phase === "uploading" ? "上传参考图" : "已中断"} {uploadProgress.done}/{uploadProgress.total} 张
-                  <span className="prog-num">
-                    {" "}
-                    · {formatMb(uploadProgress.loadedBytes)} / {formatMb(uploadProgress.totalBytes)} MB
-                  </span>
-                </span>
-                {phase === "uploading" ? (
-                  <button type="button" className="fchip" onClick={cancelUpload}>
-                    取消上传
-                  </button>
-                ) : (
-                  <button type="button" className="fchip" onClick={discardPending}>
-                    放弃已传
-                  </button>
-                )}
-              </div>
-              <div
-                className="prog-track"
-                role="progressbar"
-                aria-label="参考图上传进度"
-                aria-valuemin={0}
-                aria-valuemax={uploadProgress.totalBytes}
-                aria-valuenow={Math.min(uploadProgress.loadedBytes, uploadProgress.totalBytes)}
-              >
-                <div
-                  className={`prog-fill${phase === "uploading" ? " live" : ""}`}
-                  style={{
-                    width: `${uploadProgress.totalBytes > 0 ? Math.min(100, (uploadProgress.loadedBytes / uploadProgress.totalBytes) * 100) : 0}%`
-                  }}
-                />
-              </div>
-            </div>
-          )}
-        </div>
+        <RefDropzone
+          picks={refPicks}
+          phase={phase}
+          progress={uploadProgress}
+          busy={busy}
+          dragOver={dragOver}
+          onDragOverChange={setDragOver}
+          onFiles={addRefFiles}
+          onRemove={removeRef}
+          onCancelUpload={cancelUpload}
+          onDiscardPending={discardPending}
+        />
         <div className={`bgm-pick${bgmPhase === "uploading" ? " busy" : ""}`}>
           <label className="bgm-pick-label">
             <input

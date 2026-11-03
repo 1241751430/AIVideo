@@ -11,18 +11,37 @@ from pathlib import Path
 from unittest.mock import patch
 
 from render import (
+    BGM_FALLBACK_GAIN,
+    BGM_SOLO_LUFS,
+    BGM_TARGET_LUFS,
+    QC_BLACK_MIN_DURATION,
+    QC_DURATION_TOLERANCE_RATIO,
+    QC_SILENCE_MIN_DURATION,
+    QC_SILENCE_NOISE,
+    bgm_target_lufs,
+    build_black_detect_command,
     build_bgm_mix_command,
+    build_caption_ass,
     build_clip_command,
     build_image_prepare_command,
+    build_silence_detect_command,
     build_subtitle_burn_command,
     build_title_card_fallback_command,
+    compute_caption_layout,
+    describe_quality_issues,
+    escape_ass_text,
     escape_drawtext,
     escape_filter_path,
     find_bgm,
+    format_ass_timestamp,
     has_audio_stream,
     make_clip,
     normalize_positive_number,
     normalize_manifest,
+    parse_black_intervals,
+    parse_loudnorm_measurement,
+    parse_silence_intervals,
+    parse_srt_cues,
     prepare_manifest_media,
     resolve_media_path,
     resolve_project_path,
@@ -290,27 +309,82 @@ class TestBuildClipCommand(unittest.TestCase):
         self.assertIn("libx264", cmd)
         self.assertIn("-crf", cmd)
 
-    def test_subtitle_burn_command_styles_subtitles(self):
+    def test_subtitle_burn_command_uses_prepared_caption_file(self):
         """
-        功能：验证字幕烧录命令包含样式与边距参数
-        @author zhangbaohong  @date 2026-09-17  @see https://github.com/1241751430/AIVideo.git
+        功能：验证字幕烧录命令直接吃已排好版的字幕文件，不再用 force_style 让 libass 猜样式
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
         """
-        cmd = build_subtitle_burn_command(Path("/tmp/in.mp4"), Path("/tmp/captions.srt"), Path("/tmp/out.mp4"))
+        cmd = build_subtitle_burn_command(Path("/tmp/in.mp4"), Path("/tmp/captions.ass"), Path("/tmp/out.mp4"))
         joined = " ".join(cmd)
-        self.assertIn("force_style", joined)
-        self.assertIn("Outline=2", joined)
-        self.assertIn("MarginV=90", joined)
+        self.assertIn("subtitles=", joined)
+        self.assertIn("/tmp/captions.ass", joined)
+        # 样式已写进 ASS 的 Style 行：再传 force_style 会覆盖它，等于把排版改回旧的猜法。
+        self.assertNotIn("force_style", joined)
 
     def test_bgm_mix_command_ducks_music_under_voice(self):
         """
-        功能：验证 BGM 混音命令使用侧链压缩让人声优先
+        功能：验证 BGM 混音命令先做响度归一、再侧链压缩让人声优先，最后限幅防削顶
         @author zhangbaohong  @date 2026-09-17  @see https://github.com/1241751430/AIVideo.git
         """
         cmd = build_bgm_mix_command(Path("/tmp/in.mp4"), Path("/tmp/bgm.mp3"), Path("/tmp/out.mp4"))
         joined = " ".join(cmd)
         self.assertIn("sidechaincompress", joined)
-        self.assertIn("volume=0.22", joined)
         self.assertIn("duration=first", joined)
+        self.assertIn("alimiter", joined)
+        # amix 缺省会把两路平均，把刚归一的 BGM 又压低一半，必须显式关掉。
+        self.assertIn("normalize=0", joined)
+
+    def test_bgm_mix_command_normalizes_to_target_loudness(self):
+        """
+        功能：验证测量结果就位时用线性 loudnorm 把 BGM 拉到目标响度，而不是靠固定衰减系数
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        loudness = {
+            "input_i": "-31.20",
+            "input_tp": "-2.10",
+            "input_lra": "6.40",
+            "input_thresh": "-41.30",
+            "target_offset": "0.50",
+        }
+        joined = " ".join(build_bgm_mix_command(Path("/tmp/in.mp4"), Path("/tmp/bgm.mp3"), Path("/tmp/out.mp4"), loudness))
+        self.assertIn(f"loudnorm=I={BGM_TARGET_LUFS}", joined)
+        self.assertIn("measured_I=-31.20", joined)
+        self.assertIn("measured_thresh=-41.30", joined)
+        self.assertIn("linear=true", joined)
+        # 有了测量值就不该再叠一层固定衰减，否则两级衰减会让音乐小到听不见。
+        self.assertNotIn(f"volume={BGM_FALLBACK_GAIN}", joined)
+
+    def test_bgm_mix_command_falls_back_when_measurement_missing(self):
+        """
+        功能：验证测量不可用时退回旧的固定衰减，成片仍有音乐（宁可响度不准也不静音）
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        joined = " ".join(
+            build_bgm_mix_command(Path("/tmp/in.mp4"), Path("/tmp/bgm.mp3"), Path("/tmp/out.mp4"), None)
+        )
+        self.assertIn(f"volume={BGM_FALLBACK_GAIN}", joined)
+        self.assertNotIn("loudnorm", joined)
+        self.assertIn("sidechaincompress", joined)
+
+    def test_bgm_target_depends_on_voice(self):
+        """
+        功能：验证有人声时 BGM 压低当配角，无人声时抬高当主体
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        self.assertEqual(bgm_target_lufs(True), BGM_TARGET_LUFS)
+        self.assertEqual(bgm_target_lufs(False), BGM_SOLO_LUFS)
+        self.assertLess(float(BGM_SOLO_LUFS), 0)
+        self.assertNotEqual(BGM_SOLO_LUFS, BGM_TARGET_LUFS)
+        joined = " ".join(
+            build_bgm_mix_command(
+                Path("/tmp/in.mp4"),
+                Path("/tmp/bgm.mp3"),
+                Path("/tmp/out.mp4"),
+                {"input_i": "-20", "input_tp": "-1", "input_lra": "5", "input_thresh": "-30"},
+                has_voice=False,
+            )
+        )
+        self.assertIn(f"loudnorm=I={BGM_SOLO_LUFS}", joined)
 
     def test_image_prepare_command_outputs_png(self):
         """
@@ -634,6 +708,242 @@ class TestFindBgm(unittest.TestCase):
         result = find_bgm(Path("/project"))
         self.assertIsNotNone(result)
         self.assertTrue(str(result).endswith("bgm.mp3"))
+
+
+class TestCaptionLayout(unittest.TestCase):
+    def test_portrait_landscape_font_scales_with_height(self):
+        """
+        功能：验证字号按画面高度等比放大，竖屏与横屏得到不同的像素但同样比例
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        portrait = compute_caption_layout(1080, 1920)
+        landscape = compute_caption_layout(1920, 1080)
+        # 同样 9:16 / 16:9 的两种成片，字号必须随高度走，而不是写死一个数
+        self.assertAlmostEqual(portrait["fontSize"] / 1920, landscape["fontSize"] / 1080, delta=0.005)
+        self.assertGreater(portrait["fontSize"], landscape["fontSize"])
+
+    def test_portrait_keeps_more_bottom_safe_area(self):
+        """
+        功能：验证竖屏底边距比横屏更大——竖屏成片底部有平台的操作栏
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        portrait = compute_caption_layout(1080, 1920)
+        landscape = compute_caption_layout(1920, 1080)
+        self.assertGreater(portrait["marginV"] / 1920, landscape["marginV"] / 1080)
+
+    def test_outline_follows_font_size_and_is_bounded(self):
+        """
+        功能：验证描边随字号放大但被上下限夹住，极小或极大画布都不会算出荒谬的边宽
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        tiny = compute_caption_layout(144, 256)
+        huge = compute_caption_layout(4320, 7680)
+        self.assertGreaterEqual(tiny["outline"], 2)
+        self.assertLessEqual(huge["outline"], 8)
+        self.assertLess(tiny["outline"], huge["outline"])
+
+    def test_degenerate_dimensions_do_not_crash(self):
+        """
+        功能：验证坏清单里的零/负尺寸不会除零或算出负数字号
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        layout = compute_caption_layout(0, 0)
+        self.assertGreater(layout["fontSize"], 0)
+        self.assertGreater(layout["marginV"], 0)
+        self.assertGreater(layout["marginH"], 0)
+
+
+class TestSrtToAss(unittest.TestCase):
+    SRT = (
+        "1\n00:00:00,000 --> 00:00:02,500\n第一句台词\n\n"
+        "2\n00:00:02,500 --> 00:00:05,000\n第二句\n换行也算\n\n"
+    )
+
+    def test_parses_cues_and_skips_broken_blocks(self):
+        """
+        功能：验证 SRT 解析能处理索引、毫秒与坏块（时间倒挂/非时间行整块丢弃）
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        cues = parse_srt_cues(self.SRT + "3\n00:00:09,000 --> 00:00:08,000\n倒挂\n\n乱码块\n")
+        self.assertEqual(len(cues), 2)
+        self.assertAlmostEqual(cues[0]["start"], 0.0)
+        self.assertAlmostEqual(cues[0]["end"], 2.5)
+        self.assertEqual(cues[1]["text"], "第二句\n换行也算")
+
+    def test_timestamp_rounding_keeps_centiseconds_in_range(self):
+        """
+        功能：验证 ASS 时间戳用百分秒且进位后不会出现 100
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        self.assertEqual(format_ass_timestamp(0), "0:00:00.00")
+        self.assertEqual(format_ass_timestamp(2.5), "0:00:02.50")
+        self.assertEqual(format_ass_timestamp(61.999), "0:01:02.00")
+        # 小时位也要正确进位（毫秒源数据取 6ms，避开 x.xx5 的浮点表示误差）
+        self.assertEqual(format_ass_timestamp(3661.006), "1:01:01.01")
+
+    def test_ass_declares_playres_equal_to_output(self):
+        """
+        功能：验证 ASS 把 PlayResX/Y 写成成片尺寸——这是字号与边距成为真实像素的前提
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        cues = [{"start": 0.0, "end": 2.0, "text": "你好"}]
+        ass = build_caption_ass(cues, 1080, 1920)
+        self.assertIn("PlayResX: 1080", ass)
+        self.assertIn("PlayResY: 1920", ass)
+        self.assertIn("[V4+ Styles]", ass)
+        self.assertIn("[Events]", ass)
+        self.assertIn("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,你好", ass)
+        layout = compute_caption_layout(1080, 1920)
+        # 关键词 Style 行必须带上算出来的字号与底边距，否则 PlayRes 只是一句空话
+        self.assertIn(f",{layout['fontSize']},", ass)
+        self.assertIn(f",{layout['marginV']}", ass)
+
+    def test_escape_blocks_ass_override_tags(self):
+        """
+        功能：验证花括号被转义：台词里的 {\\an8} 这类 ASS 覆盖标签不能真的生效
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        self.assertEqual(escape_ass_text("{\\an8}顶"), "\\{\\\\an8\\}顶")
+        self.assertEqual(escape_ass_text("上\n下"), "上\\N下")
+        ass = build_caption_ass([{"start": 0.0, "end": 1.0, "text": "{\\an8}"}], 1080, 1920)
+        # 正文里不应留下可被 libass 识别的裸 {\an8} 标签
+        dialogue = next(line for line in ass.splitlines() if line.startswith("Dialogue:"))
+        self.assertNotIn("{\\an8}", dialogue)
+
+
+class TestLoudnormMeasurement(unittest.TestCase):
+    def test_extracts_json_from_stderr_noise(self):
+        """
+        功能：验证能从 loudnorm 混杂在 stderr 的统计里挑出测量 JSON
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        text = (
+            'frame=  100 fps=0.0\n{\n  "input_i" : "-31.20",\n  "input_tp" : "-2.10",\n'
+            '  "input_lra" : "6.40",\n  "input_thresh" : "-41.30",\n  "target_offset" : "0.50"\n}\n'
+            'frame=  200 fps=10\n'
+        )
+        measurement = parse_loudnorm_measurement(text)
+        self.assertIsNotNone(measurement)
+        self.assertEqual(measurement["input_i"], "-31.20")
+        self.assertEqual(measurement["target_offset"], "0.50")
+
+    def test_inf_and_missing_fields_are_unusable(self):
+        """
+        功能：验证 -inf（静音曲子）与缺字段都判为测量不可用，交给固定衰减兜底
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        silent = '{"input_i" : "-inf", "input_tp" : "-inf", "input_lra" : "0.00", "input_thresh" : "-inf"}'
+        self.assertIsNone(parse_loudnorm_measurement(silent))
+        partial = '{"input_i" : "-20.00", "input_tp" : "-1.00"}'
+        self.assertIsNone(parse_loudnorm_measurement(partial))
+        self.assertIsNone(parse_loudnorm_measurement("no json here"))
+
+
+class TestQualityCheck(unittest.TestCase):
+    def test_detect_commands_carry_thresholds(self):
+        """
+        功能：验证黑屏/静音检测命令带上阈值——阈值写死在滤镜串里，一旦改丢就变成「什么也测不出」
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        black = build_black_detect_command(Path("/tmp/final.mp4"))
+        joined_black = " ".join(black)
+        self.assertIn(f"blackdetect=d={QC_BLACK_MIN_DURATION}", joined_black)
+        self.assertIn("pic_th=0.98", joined_black)
+        # -an：黑屏检测不需要音频，省掉一条解码链
+        self.assertIn("-an", black)
+        self.assertEqual(black[-2:], ["null", "-"])
+
+        silence = build_silence_detect_command(Path("/tmp/final.mp4"))
+        joined_silence = " ".join(silence)
+        self.assertIn(f"silencedetect=noise={QC_SILENCE_NOISE}", joined_silence)
+        self.assertIn(f"d={QC_SILENCE_MIN_DURATION}", joined_silence)
+        # -vn：静音检测只需音频
+        self.assertIn("-vn", silence)
+        self.assertEqual(silence[-2:], ["null", "-"])
+
+    def test_parse_black_intervals_pairs_start_and_end(self):
+        """
+        功能：验证 blackdetect 日志能配对成区间，且 duration 缺失时用 end-start 兜底
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        log = (
+            "[blackdetect @ 0x7f8] black_start:1.200 black_end:1.800 black_duration:0.600\n"
+            "[blackdetect @ 0x7f8] black_start:5.000 black_end:6.000\n"
+        )
+        intervals = parse_black_intervals(log)
+        self.assertEqual(len(intervals), 2)
+        self.assertAlmostEqual(intervals[0]["start"], 1.2)
+        self.assertAlmostEqual(intervals[0]["duration"], 0.6)
+        # 没有 black_duration 时按区间长度兜底
+        self.assertAlmostEqual(intervals[1]["duration"], 1.0)
+
+    def test_parse_black_intervals_handles_black_to_end(self):
+        """
+        功能：验证「黑到片尾」只有 black_start 没有 black_end 时也不丢，duration 记为 None
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        intervals = parse_black_intervals("[blackdetect @ 0x1] black_start:9.500\n")
+        self.assertEqual(len(intervals), 1)
+        self.assertAlmostEqual(intervals[0]["start"], 9.5)
+        self.assertIsNone(intervals[0]["end"])
+        self.assertIsNone(intervals[0]["duration"])
+        self.assertEqual(parse_black_intervals("no blackdetect output"), [])
+
+    def test_parse_silence_intervals_handles_negative_start(self):
+        """
+        功能：验证 silence_start 为负数（从 0 之前就开始静音）时夹到 0，未闭合区间同样保留
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        log = (
+            "[silencedetect @ 0x1] silence_start: -0.005\n"
+            "[silencedetect @ 0x1] silence_end: 3.000 | silence_duration: 3.005\n"
+            "[silencedetect @ 0x1] silence_start: 12.000\n"
+        )
+        intervals = parse_silence_intervals(log)
+        self.assertEqual(len(intervals), 2)
+        self.assertEqual(intervals[0]["start"], 0.0)
+        self.assertAlmostEqual(intervals[0]["duration"], 3.005)
+        self.assertIsNone(intervals[1]["end"])
+        self.assertAlmostEqual(intervals[1]["start"], 12.0)
+
+    def test_describe_quality_issues_reports_black_and_duration(self):
+        """
+        功能：验证黑屏与时长偏差会被翻成人话，且时长偏差刚好等于 5% 时不算问题
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        interval = [{"start": 3.0, "end": 4.0, "duration": 1.0}]
+        issues = describe_quality_issues(interval, [], 20.0, 20.0, has_voice=False)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("3.0s", issues[0])
+        self.assertIn("1.0s 纯黑", issues[0])
+
+        # 恰好等于容差边界：不报（用 >，不是 >=）
+        at_edge = 20.0 * (1 + QC_DURATION_TOLERANCE_RATIO)
+        self.assertEqual(describe_quality_issues([], [], 20.0, at_edge, has_voice=False), [])
+        beyond = describe_quality_issues([], [], 20.0, 20.0 * 1.2, has_voice=False)
+        self.assertEqual(len(beyond), 1)
+        self.assertIn("时长", beyond[0])
+
+    def test_describe_quality_issues_ignores_silence_without_voice(self):
+        """
+        功能：验证没有旁白时不报静音——纯 BGM/纯标题卡的片子本来就不该有台词声
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        silence = [{"start": 2.0, "end": 5.0, "duration": 3.0}]
+        self.assertEqual(describe_quality_issues([], silence, 10.0, 10.0, has_voice=False), [])
+        issues = describe_quality_issues([], silence, 10.0, 10.0, has_voice=True)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("无声段", issues[0])
+
+    def test_describe_quality_issues_skips_duration_when_unknown(self):
+        """
+        功能：验证时长探测失败（actual=0）时不硬凑一条时长告警，只报已确认的黑屏
+        @author zhangbaohong  @date 2026-11-03  @see https://github.com/1241751430/AIVideo.git
+        """
+        interval = [{"start": 1.0, "end": None, "duration": None}]
+        issues = describe_quality_issues(interval, [], 10.0, 0.0, has_voice=True)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("一直到结尾", issues[0])
 
 
 if __name__ == "__main__":

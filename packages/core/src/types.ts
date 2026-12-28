@@ -7,7 +7,7 @@
  */
 
 export type GenerationMode = "script" | "video";
-export type ProviderCapability = "text" | "image" | "video" | "speech" | "music";
+export type ProviderCapability = "text" | "image" | "video" | "speech" | "music" | "vision";
 
 export interface GenerateRequest {
   theme?: string;
@@ -263,6 +263,13 @@ export interface RenderManifestFile {
   };
 }
 
+export interface ProviderPrice {
+  /** 计价单位：token / image / second / audio-second / call。 */
+  unit: string;
+  /** 每单位美元价格；缺省表示不计价（仅记录用量）。 */
+  perUnitUsd?: number;
+}
+
 export interface ProviderConfig {
   type: string;
   capability: ProviderCapability;
@@ -293,6 +300,10 @@ export interface ProviderConfig {
   referenceImageRole?: "first_frame" | "reference_image";
   /** 单次请求最多下发几张参考图（图片与视频侧共用）；缺省按内置保守上限。 */
   maxReferenceImages?: number;
+  /** 视频提供者是否支持原生音频/对白生成（Seedance 2.x 系列等）。 */
+  nativeAudio?: boolean;
+  /** 计价信息：供成本账本按用量计算美元成本。 */
+  pricing?: ProviderPrice;
 }
 
 export interface ProviderProfileConfig {
@@ -301,6 +312,7 @@ export interface ProviderProfileConfig {
   video?: string;
   speech?: string;
   music?: string;
+  vision?: string;
 }
 
 export interface AppConfig {
@@ -378,6 +390,14 @@ export interface VideoGenerationRequest {
    * (project assets or user-supplied reference images).
    */
   referenceImagePaths?: string[];
+  /** 生成策略：native 请求模型同时产出原生音频/对白；none 仅画面（缺省）。 */
+  audio?: "native" | "none";
+  /** 对白台词（audio=native 时供模型做口型同步）。 */
+  dialogue?: string;
+  /** 首帧图（可选，优先级高于 referenceImagePaths[0]）。 */
+  firstFramePath?: string;
+  /** 尾帧图（可选）。 */
+  lastFramePath?: string;
 }
 
 export interface VideoModelProvider {
@@ -438,12 +458,30 @@ export interface MusicProvider {
   synthesizeMusic(request: MusicGenerationRequest): Promise<{ outputPath: string } | null>;
 }
 
+export interface VisionGenerationRequest {
+  prompt: string;
+  /** 图片路径或 data URI 列表。 */
+  images?: string[];
+  /** 文本上下文（如分镜提示词）。 */
+  text?: string;
+}
+
+export interface VisionModelProvider {
+  readonly id: string;
+  readonly capability: "vision";
+  readonly isRemote: boolean;
+  test(options?: { live?: boolean }): Promise<ProviderHealth>;
+  /** 返回模型对请求的文本回答（通常是 JSON）。 */
+  analyze(request: VisionGenerationRequest): Promise<string>;
+}
+
 export interface ProviderSelection {
   text?: TextModelProvider;
   image?: ImageModelProvider;
   video?: VideoModelProvider;
   speech?: SpeechProvider;
   music?: MusicProvider;
+  vision?: VisionModelProvider;
 }
 
 export interface ProjectArtifacts {

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "builtin.script-only",
+  "name": "仅脚本与分镜",
+  "description": "只要文案、分镜与字幕，不生成画面也不渲染；适合快速产出脚本交人工审阅。",
+  "nodes": [
+    { "id": "brief", "type": "core.input.brief", "values": { "theme": "新品发布短视频", "content": "三个核心卖点", "durationSeconds": 20, "aspectRatio": "9:16", "language": "zh-CN", "platform": "douyin", "skill": "auto" }, "position": { "x": 0, "y": 160 } },
+    { "id": "skill", "type": "core.skill.select", "values": {}, "position": { "x": 280, "y": 140 } },
+    { "id": "script", "type": "core.script.generate", "values": {}, "position": { "x": 540, "y": 140 } },
+    { "id": "storyboard", "type": "core.storyboard.build", "values": {}, "position": { "x": 800, "y": 140 } },
+    { "id": "captions", "type": "core.captions.build", "values": {}, "position": { "x": 1060, "y": 140 } }
+  ],
+  "edges": [
+    { "id": "e1", "from": { "node": "brief", "port": "brief" }, "to": { "node": "skill", "port": "brief" } },
+    { "id": "e2", "from": { "node": "skill", "port": "brief" }, "to": { "node": "script", "port": "brief" } },
+    { "id": "e3", "from": { "node": "skill", "port": "skill" }, "to": { "node": "script", "port": "skill" } },
+    { "id": "e4", "from": { "node": "script", "port": "brief" }, "to": { "node": "storyboard", "port": "brief" } },
+    { "id": "e5", "from": { "node": "script", "port": "script" }, "to": { "node": "storyboard", "port": "script" } },
+    { "id": "e6", "from": { "node": "storyboard", "port": "storyboard" }, "to": { "node": "captions", "port": "storyboard" } }
+  ]
+}

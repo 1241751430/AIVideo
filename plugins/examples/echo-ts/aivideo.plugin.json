@@ -1,0 +1,8 @@
+{
+  "id": "example.echo-ts",
+  "name": "示例 TS 节点",
+  "version": "1.0.0",
+  "description": "演示第三方 TS 插件的节点定义与执行器（无需任何外部依赖）。",
+  "engines": { "aivideo": ">=0.2.0" },
+  "ts": "src/index.js"
+}

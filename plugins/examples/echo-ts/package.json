@@ -1,0 +1,7 @@
+{
+  "name": "aivideo-plugin-example-echo-ts",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "aivideo": { "plugin": true }
+}

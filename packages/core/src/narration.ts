@@ -29,7 +29,7 @@ import type { ScriptLine, ScriptRole } from "./types.js";
 const NARRATION_CONCURRENCY = 3;
 
 /** 角色之间的停顿（毫秒）：太短两句会黏在一起，太长会把节奏拖垮。 */
-const NARRATION_GAP_MS = 250;
+export const NARRATION_GAP_MS = 250;
 
 /** 拼接后统一的音频格式：与本地 `say` 的 LEI16@22050 一致，避免每次拼接都换一套参数。 */
 const NARRATION_SAMPLE_RATE = 22050;
@@ -171,7 +171,7 @@ export async function synthesizeNarration(input: {
  * @param roles 角色表；缺省时不解析角色音色
  * @returns 按播出顺序排列的语音段（至少一条）
  */
-function speechSegmentsFor(
+export function speechSegmentsFor(
   shot: { narration: string; lines?: ScriptLine[]; voice?: string },
   roles?: ScriptRole[]
 ): NarrationSpeechSegment[] {
@@ -239,7 +239,7 @@ async function synthesizeAndStitch(input: {
  * 单条命令而非「先造静音文件再 concat demuxer」：静音由 lavfi 现场生成，少一次落盘，也不会因各段采样率不同而让 concat 失败。
  * @param input 分段路径、目标路径与停顿毫秒
  */
-async function concatNarrationSegments(input: {
+export async function concatNarrationSegments(input: {
   projectDir: string;
   shotId: string;
   segments: Array<{ path: string }>;

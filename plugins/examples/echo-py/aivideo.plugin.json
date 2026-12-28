@@ -1,0 +1,8 @@
+{
+  "id": "example.echo-py",
+  "name": "示例 Python 节点",
+  "version": "1.0.0",
+  "description": "演示第三方 Python 插件：子进程桥 + aivideo_nodes SDK（纯标准库）。",
+  "engines": { "aivideo": ">=0.2.0" },
+  "python": { "module": "aivideo_plugin_echo" }
+}

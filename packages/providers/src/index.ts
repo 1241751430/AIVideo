@@ -26,6 +26,8 @@ import {
   validateLocalImageFile,
   VideoGenerationRequest,
   VideoModelProvider,
+  VisionGenerationRequest,
+  VisionModelProvider,
   resolveProfile
 } from "@aivideo/core";
 
@@ -277,6 +279,73 @@ class OpenAICompatibleTextProvider extends RemoteApiKeyProvider implements TextM
         throw new Error(`Provider ${this.id} returned an empty response.`);
       }
       return content;
+    });
+  }
+}
+
+/**
+ * OpenAI 兼容视觉理解提供者：/chat/completions 带 image_url 多模态消息，用于分镜评审与抽帧打分。
+ * 兼容 OpenAI、火山方舟、DashScope 兼容模式的视觉模型；图片以 data URI 内联。
+ */
+class OpenAIVisionProvider extends RemoteApiKeyProvider implements VisionModelProvider {
+  readonly capability = "vision" as const;
+
+  /**
+   * 功能：复用 probe 完成视觉提供者的健康检查（配置就绪 / live 探测）。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  async test(options?: { live?: boolean }): Promise<ProviderHealth> {
+    return this.probe(options, "Configured and ready for vision calls.");
+  }
+
+  /**
+   * 功能：把文本与图片拼成多模态消息调用 /chat/completions，返回模型文本回答。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  async analyze(request: VisionGenerationRequest): Promise<string> {
+    assertSafeBaseURL(this.config);
+    const apiKey = this.getApiKey();
+    if (!apiKey || !this.config.baseURL || !this.config.model) {
+      throw new Error(`Provider ${this.id} is missing baseURL, model, or API key.`);
+    }
+    const content: Array<Record<string, unknown>> = [];
+    if (request.text) {
+      content.push({ type: "text", text: request.text });
+    }
+    content.push({ type: "text", text: request.prompt });
+    for (const imagePath of request.images ?? []) {
+      const dataUri = imagePath.startsWith("data:") ? imagePath : imageToDataURI(imagePath);
+      content.push({ type: "image_url", image_url: { url: dataUri } });
+    }
+    return withRetry(async () => {
+      const response = await fetchWithTimeout(
+        `${this.config.baseURL}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model: this.config.model,
+            temperature: 0.2,
+            messages: [{ role: "user", content }]
+          })
+        },
+        MODEL_REQUEST_TIMEOUT_MS
+      );
+      if (!response.ok) {
+        const detail = await safeReadErrorBody(response);
+        throw new Error(`Provider ${this.id} vision call failed with HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+      }
+      const payload = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const answer = payload.choices?.[0]?.message?.content;
+      if (!answer) {
+        throw new Error(`Provider ${this.id} vision call returned an empty response.`);
+      }
+      return answer;
     });
   }
 }
@@ -580,11 +649,18 @@ class ArkSeedanceVideoProvider extends RemoteApiKeyProvider implements VideoMode
   private async createTask(request: VideoGenerationRequest, apiKey: string): Promise<string> {
     const duration = Math.max(2, Math.min(12, Math.round(request.durationSeconds)));
     const content = this.buildContent(request);
+    const maybeDialogue = request.dialogue?.trim();
+    const textItem = content[content.length - 1] as Record<string, unknown>;
+    if (maybeDialogue) {
+      textItem.text = `${String(textItem.text)}\n台词（按此对白生成口型与语音）：${maybeDialogue}`;
+    }
     const body: Record<string, unknown> = {
       model: this.config.model,
       content,
       duration,
       ...(request.aspectRatio ? { ratio: request.aspectRatio } : {}),
+      // 原生音频：仅当模型支持（config.nativeAudio）且调用方要求时请求；请求体字段名遵循 Ark 2.x 的 generate_audio。
+      ...(request.audio === "native" && this.config.nativeAudio ? { generate_audio: true } : {}),
       ...(this.config.extraBody ?? {})
     };
 
@@ -626,6 +702,19 @@ class ArkSeedanceVideoProvider extends RemoteApiKeyProvider implements VideoMode
    */
   private buildContent(request: VideoGenerationRequest): Array<Record<string, unknown>> {
     const text = { type: "text", text: request.prompt };
+    const frames = [request.firstFramePath, request.lastFramePath].filter(Boolean) as string[];
+    if (frames.length > 0) {
+      // 显式首尾帧：优先于 referenceImagePaths（角色参考图与首尾帧互斥）。
+      const roles = ["first_frame", "last_frame"];
+      return [
+        ...frames.slice(0, 2).map((imagePath, index) => ({
+          type: "image_url",
+          image_url: { url: imageToDataURI(imagePath) },
+          role: roles[index]
+        })),
+        text
+      ];
+    }
     const paths = request.referenceImagePaths ?? [];
     if (paths.length === 0) {
       return [text];
@@ -1228,6 +1317,7 @@ const imageProviderRegistry = new Map<string, ProviderFactory<ImageModelProvider
 const videoProviderRegistry = new Map<string, ProviderFactory<VideoModelProvider>>();
 const speechProviderRegistry = new Map<string, ProviderFactory<SpeechProvider>>();
 const musicProviderRegistry = new Map<string, ProviderFactory<MusicProvider>>();
+const visionProviderRegistry = new Map<string, ProviderFactory<VisionModelProvider>>();
 
 textProviderRegistry.set("local-rule-text", () => new LocalRuleTextProvider());
 textProviderRegistry.set("openai-compatible", (id, cfg) => new OpenAICompatibleTextProvider(id, cfg));
@@ -1239,6 +1329,7 @@ speechProviderRegistry.set("local-say", (id) => new LocalSpeechProvider(id));
 speechProviderRegistry.set("ark-tts-speech", (id, cfg) => new ArkTTSSpeechProvider(id, cfg));
 musicProviderRegistry.set("local-library-music", (id, cfg) => new LocalLibraryMusicProvider(id, cfg));
 musicProviderRegistry.set("noop-music", (id) => new NoopMusicProvider(id));
+visionProviderRegistry.set("openai-vision", (id, cfg) => new OpenAIVisionProvider(id, cfg));
 
 /**
  * @author zhangbaohong  @date 2026-09-17  @see https://github.com/1241751430/AIVideo.git
@@ -1278,6 +1369,14 @@ export function registerSpeechProvider(type: string, factory: ProviderFactory<Sp
  */
 export function registerMusicProvider(type: string, factory: ProviderFactory<MusicProvider>): void {
   musicProviderRegistry.set(type, factory);
+}
+
+/**
+ * 功能：向视觉理解提供者注册表登记一个 provider type 工厂。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+export function registerVisionProvider(type: string, factory: ProviderFactory<VisionModelProvider>): void {
+  visionProviderRegistry.set(type, factory);
 }
 
 /**
@@ -1322,7 +1421,8 @@ export function createProviderSelection(config: AppConfig, profileName?: string)
     image: instantiateFromRegistry(imageProviderRegistry, config, profile.image, "image"),
     video: instantiateFromRegistry(videoProviderRegistry, config, profile.video, "video"),
     speech: instantiateFromRegistry(speechProviderRegistry, config, profile.speech, "speech"),
-    music: instantiateFromRegistry(musicProviderRegistry, config, profile.music, "music")
+    music: instantiateFromRegistry(musicProviderRegistry, config, profile.music, "music"),
+    vision: instantiateFromRegistry(visionProviderRegistry, config, profile.vision, "vision")
   };
 }
 
@@ -1345,7 +1445,8 @@ export async function testProviders(
     instantiateFromRegistry(imageProviderRegistry, config, profile.image, "image"),
     instantiateFromRegistry(videoProviderRegistry, config, profile.video, "video"),
     instantiateFromRegistry(speechProviderRegistry, config, profile.speech, "speech"),
-    instantiateFromRegistry(musicProviderRegistry, config, profile.music, "music")
+    instantiateFromRegistry(musicProviderRegistry, config, profile.music, "music"),
+    instantiateFromRegistry(visionProviderRegistry, config, profile.vision, "vision")
   ].filter(Boolean);
 
   return Promise.all(checks.map((provider) => provider!.test({ live })));

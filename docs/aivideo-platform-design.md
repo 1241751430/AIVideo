@@ -216,7 +216,7 @@ def echo(inputs, values, context):
 | `core.deliver.package` | `script, storyboard, video, qc, license[]` → `deliverable` | 汇总 provenance、AIGC 标识、script.md、来源清单 |
 | `core.output.video` | `video`（+`deliverable`?）→ `video` | 输出节点，UI 在此给预览/下载 |
 
-**默认工作流** `workflows/一键出片.json` 连接以上节点（并在 `workflows/` 另放 `script-only.json`、`dialog-video.json`）。
+**默认工作流** `workflows/one-click.json`（id `builtin.one-click`）连接以上 16 个节点；`workflows/script-only.json`（id `builtin.script-only`）只跑输入→技能→脚本→分镜→字幕，不产生任何远端费用。
 
 ## 七、Provider 层
 
@@ -288,3 +288,10 @@ def echo(inputs, values, context):
 - **W3**：VLM 评审 / 审核 / AIGC / 成本账本 / 预算 / 工作流导入导出 / 内置模板 / Docker / README / 收尾清理。
 
 > 按用户指示：本阶段不写测试用例、不做鉴权。
+
+### 实施状态（2026-12-28）
+
+- W0–W3 代码已全部落地：`@aivideo/graph`、`@aivideo/node-sdk`（含 DSL）、`sdk/python/aivideo_nodes`、`@aivideo/plugin-host`、`@aivideo/plugins-core`（16 个内置节点）、新 `apps/server`（SQLite + CAS + RunService + 插件/提供者/设置/成本路由）、新 `apps/cli`、新 `apps/web`（工作台 / 画布编辑器 / 运行 / 插件 / 设置）、两个示例插件与两个内置工作流。
+- 部署：`Dockerfile` 改用 `node:22.13-bookworm-slim`（`node:sqlite` 免 flag），`docker-compose.yml` 挂载 `./data`、`./workflows`、`./plugins/examples`、`./assets/bgm-library`。
+- 端到端验证（本机无 ffmpeg 的部分为环境限制）：TS 与 Python 示例插件安装/执行/缓存命中；`builtin.script-only` 两次运行第二次全节点 `cached`；`/api/healthz`、`/api/workflows`、`/api/plugins`、`/api/providers` 正常；无头浏览器打开工作台与画布（16 节点 38 连线）无控制台错误。
+- 尚未完成：`render` / `qc` 节点依赖 ffmpeg，需在装有 ffmpeg 的机器或 Docker 镜像内做一次真实出片验证。

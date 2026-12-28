@@ -1,323 +1,339 @@
-# AI Video Agent CLI
+# AIVideo — a node-graph, open-plugin video creation platform
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-AI Video Agent CLI is a local AI-powered video production tool. Provide a topic, key content, or reference images — the agent picks a content skill, generates copy & storyboard, prepares render assets, and exports a video when `ffmpeg` is available.
+AIVideo is a local-first, open-source plugin platform. It turns "copy → storyboard → assets → voice → render → QC → delivery" into one **typed node graph** you arrange on a canvas, freeze into workflow JSON or a code DSL, and extend with any TS or Python node and any model.
 
-## 30-Second Quick Start
+It is not another fixed four-stage pipeline. Orchestration belongs to the user, capabilities belong to plugins, models belong to providers — the core only validates, schedules, caches and emits events.
 
-```bash
-# Clone, then run with Docker by default
-./aivideo create
-```
+Full architecture: [`docs/aivideo-platform-design.md`](./docs/aivideo-platform-design.md) (Chinese).
 
-The launcher script handles everything automatically:
+---
 
-- First run: creates `.env`, builds the Docker image (if Docker is available) or runs `pnpm install && pnpm build`
-- First `create`/`generate`: auto-runs `init` to generate `aivideo.config.yaml`
-- First-run guidance is shown once; later runs skip setup prompts unless dependencies or Docker files need rebuilding
-- Enters interactive mode — just describe the video you want
-
-> To use remote models (OpenAI / Qwen / Doubao etc.), add API keys to `.env` first. The app picks a provider profile from the API key you filled in.
-
-Non-interactive example:
+## 30-second start
 
 ```bash
-./aivideo generate --brief "Theme: Summer sunscreen spray; Content: lightweight; Duration: 30s"
+# 1. Clone, then start the workbench (Docker if available, host otherwise)
+./aivideo serve
+# open http://127.0.0.1:8787
+
+# 2. Or run the built-in "one-click" workflow headless, overriding brief fields
+./aivideo run workflows/one-click.json --input brief.theme="summer sunscreen spray" --input brief.durationSeconds=20
 ```
+
+On first run the launcher:
+
+- creates `.env` from `.env.example` when missing (API keys can also go in the Settings page — written to `data/secrets.env`, mode 0600)
+- builds the Docker image when Docker is available (`docker compose build`), otherwise runs `pnpm install && pnpm build` once
+- initialises the SQLite database, the content-addressed store (CAS) and the plugin directory under `./data`
+
+Remote models are selected automatically from whichever API keys are configured: with `ARK_API_KEY` you get Volcengine (default video model `doubao-seedance-2-0-pro`, text model `doubao-seed-2-0-pro-260215`); `OPENAI_API_KEY` / `DASHSCOPE_API_KEY` switch providers; with no keys you get local rule-based copy and title-card assets, stated plainly rather than pretending a model ran.
+
+"One-click" really spends remote quota (copy / images / video / speech). Test connectivity on the Settings page and set a monthly budget gate first (0 means unlimited). To produce only copy, storyboard and captions without spending, run the built-in `workflows/script-only.json`.
+
+---
 
 ## Requirements
 
-**Recommended: Docker + Docker Compose** (no host-level Node.js / Python / ffmpeg needed). The `./aivideo` launcher prefers Docker automatically; set `AIVIDEO_MODE=docker` to force Docker.
+**Recommended: Docker + Docker Compose** (no host Node / Python / ffmpeg needed). The `./aivideo` launcher prefers Docker; force either path with `AIVIDEO_MODE=docker|host`.
 
-Alternative host-level: Node.js 20.19+ (22.12+ recommended) · pnpm 10+ · Python 3.10+ · ffmpeg/ffprobe
+Host-level: **Node.js 22.13+** (the server uses built-in `node:sqlite`) · pnpm 10+ · Python 3.10+ (Python plugin bridge and `workers/media/render.py`) · ffmpeg / ffprobe (rendering and media QC)
 
-> The frontend toolchain (Vite 8 / Vitest 4) requires Node.js `^20.19.0` or `>=22.12.0`; anything older fails during install or when running tests.
+Without ffmpeg the script, storyboard and caption nodes still work; the render node fails loudly with `ffmpeg is required but not found in PATH` instead of silently skipping.
 
-> Without `ffmpeg` you can still generate scripts, storyboards, and subtitles, but cannot export the final video.
-> Video commands preflight these binaries before rendering. If they are missing, use Docker or add `--dry-run` to generate only scripts and storyboards.
+---
 
-<details>
-<summary>Installing ffmpeg (host-level only)</summary>
+## Architecture
 
-**macOS**: `brew install ffmpeg`
+```
+apps/web (React 19 + Vite 8 + @xyflow/react)
+   │ REST + SSE
+apps/server (Hono)
+   ├── routes   /api/healthz /nodes /workflows /runs /artifacts /uploads /plugins /providers /settings /costs
+   ├── RunService  ──►  SQLite  data/db.sqlite (node:sqlite, WAL)
+   ├── CasStore    ──►  CAS     data/cas/<first two hex>/<sha256>
+   └── @aivideo/plugin-host
+         ├─ TS plugins: in-process ESM import
+         └─ Python plugins: long-lived child process, NDJSON JSON-RPC over stdio
+@aivideo/graph         graph kernel: port types, validation, topological scheduling, CAS cache, run events (no I/O)
+@aivideo/node-sdk      node/plugin definition helpers, code DSL, single-node runner
+@aivideo/plugins-core  16 built-in nodes
+@aivideo/providers     model adapters: text / image / video / speech / music / vision
+@aivideo/core          deterministic primitives: brief, skills, prompt, narration stitching, render manifest…
+apps/cli               aivideo command line
+sdk/python/aivideo_nodes  Python node SDK (stdlib only)
+plugins/examples/      one TS and one Python example plugin
+workflows/             built-in workflow templates
+```
 
-**Ubuntu / Debian**: `sudo apt update && sudo apt install -y ffmpeg`
+Runtime directory `data/` (gitignored):
 
-**CentOS / Rocky**: install from your distro's package source; ensure both `ffmpeg` and `ffprobe` are in `PATH`.
+| Path | Purpose |
+|---|---|
+| `data/db.sqlite` | runs / node_executions / run_events / artifacts / cache / workflows / plugins / costs / settings |
+| `data/cas/` | content-addressed artifacts (images, video, audio, JSON), deduplicated by sha256 |
+| `data/plugins/` | installed plugins (local copies + npm `node_modules/` + `.venvs/`) |
+| `data/work/` | per-run temporary work dirs, cleaned on start/exit |
+| `data/uploads/` | uploaded reference images and other raw files |
+| `data/secrets.env` | keys saved from the Settings page (0600) |
 
-Verify: `ffmpeg -version && ffprobe -version`
-</details>
+---
 
-## Commands
+## Core concepts
+
+### Workflow JSON (`schemaVersion: 1`)
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "builtin.one-click",
+  "name": "One-click video",
+  "nodes": [
+    { "id": "brief", "type": "core.input.brief", "values": { "theme": "summer sunscreen spray", "durationSeconds": 30 }, "position": { "x": 0, "y": 0 } }
+  ],
+  "edges": [
+    { "id": "e1", "from": { "node": "brief", "port": "brief" }, "to": { "node": "script", "port": "brief" } }
+  ],
+  "groups": [{ "id": "g1", "title": "Script", "nodeIds": ["brief", "script"] }]
+}
+```
+
+- `values` are literal parameters for unconnected input ports (ComfyUI's widgets); edges win over values.
+- `position` / `groups` are editor-only; the executor ignores them.
+- An unknown node type is a **validation diagnostic**, not a crash: the editor shows a missing-plugin placeholder.
+- Exported JSON is self-contained (nodes, edges, values, layout) — send it to someone and they can import and run it (with the required plugins installed).
+
+### Port types
+
+- Base: `text` `number` `boolean` `json` `any`
+- Media: `image` `video` `audio` (runtime values are CAS refs `ArtifactRef { id, sha256, mime, size, kind, meta }`)
+- Domain: `brief` `script` `storyboard` `shot` `shot[]` `captions` `manifest` `skill` `license` `deliverable`
+- Compatibility: identical types, `any` wildcards, `T[]` only to `T[]`; `image`/`video`/`audio` do not interchange.
+
+### Node definition
+
+```ts
+interface NodeDefinition {
+  type: string;            // namespace.name, e.g. core.script.generate
+  title: string;
+  category: string;        // Input / Script / Assets / Audio / Post / Review / Delivery / Plugin
+  version: string;         // part of the cache key
+  inputs: Array<{ name: string; type: PortType; required?: boolean; default?: unknown; widget?: WidgetSpec }>;
+  outputs: Array<{ name: string; type: PortType }>;
+  flags?: { remote?: boolean; cache?: boolean; review?: boolean; isOutput?: boolean };
+}
+```
+
+- `remote`: leaves the machine / costs money; passes the budget gate before running and records a cost entry after.
+- `cache: false`: opt out of caching.
+- `isOutput`: default run target (running without a target executes the ancestor closure of every output node).
+
+### Validation and execution
+
+- Validation: missing required inputs, unknown / misdirected / incompatible ports, cycles, widget constraints (number ranges, select options, required text).
+- Scheduling: dependency counting with a ready queue, in-graph concurrency 4 by default (`AIVIDEO_GRAPH_CONCURRENCY`); the server runs 1 run concurrently by default (configurable in Settings).
+- Cache key: `sha256( nodeType@version | stableStringify(values) | input fingerprints | remote profile environment )`. Hits are marked `cached`, skip the executor, and cost nothing; changing one parameter reruns only the affected subgraph.
+- Events: `run.started / node.started / node.progress / node.log / node.finished / node.failed / run.finished / run.failed / run.cancelled`, persisted and available over SSE with `Last-Event-ID` replay.
+
+---
+
+## Built-in nodes
+
+| Node | Inputs → outputs | Notes |
+|---|---|---|
+| `core.input.brief` | params → `brief` | source of the quick-create form |
+| `core.skill.select` | `brief` → `skill` | reuses existing skill selection |
+| `core.script.generate` | `brief, skill` → `script` | remote text model, falls back to local rules and says so |
+| `core.storyboard.build` | `brief, script, skill` → `storyboard` | storyboard rules + character appearance stitching |
+| `core.image.generate` | `storyboard, refs?` → `image[]` | per-shot image generation (reference images supported) |
+| `core.video.generate` | `storyboard, image[]?` → `video[]` | per-shot video: native audio (`audio: native`), reference-image characters, first/last frames |
+| `core.audio.tts` | `storyboard, script` → `audio` (shotId map) | per-shot, per-character voices; multi-line stitching |
+| `core.timeline.align` | `storyboard, audio` → `storyboard` | rewrites shot durations from **measured** TTS length — fixes the old truncated-narration problem |
+| `core.captions.build` | `storyboard` → `captions` | SRT from aligned durations |
+| `core.bgm.pick` | `bgmStyle, duration` → `audio?` | picks a track from `assets/bgm-library/`; no track means no music, stated |
+| `core.render.video` | `storyboard, media, audio, captions, manifest` → `video` | calls `workers/media/render.py` (ffmpeg) |
+| `core.media.qc` | `video` → `qc` + passthrough `video` | ffmpeg black / silence / duration probes; warnings only |
+| `core.judge.vlm` | `image[] / video` → `scores` | vision-model scoring; explicitly skipped when no vision provider |
+| `core.moderation.check` | `text` → `moderation` | wordlist moderation |
+| `core.deliver.package` | `script, storyboard, video, qc` → `deliverable` | provenance, AIGC label, script.md, source table |
+| `core.output.video` | `video` → `video` | output node (`isOutput`); preview/download here |
+
+Templates: `workflows/one-click.json` (16 nodes, 38 edges, 4 groups) and `workflows/script-only.json` (5 nodes, no media, no render, zero remote cost).
+
+---
+
+## Code DSL
+
+```ts
+import { workflow } from "@aivideo/node-sdk/dsl";
+
+export default workflow("Quick captions", (w) => {
+  const brief = w.add("core.input.brief", { theme: "new coffee", durationSeconds: 15 });
+  const skill = w.add("core.skill.select", {}, { brief: brief.out("brief") });
+  const script = w.add("core.script.generate", {}, { brief: brief.out("brief"), skill: skill.out("skill") });
+  const board = w.add("core.storyboard.build", {}, { brief: brief.out("brief"), script: script.out("script") });
+  const captions = w.add("core.captions.build", {}, { board: board.out("storyboard") });
+  return { captions: captions.out("captions") };
+}, "user.captions-quick");
+```
+
+`toJSON()` is 1:1 with workflow JSON. Compile with:
+
+```bash
+./aivideo workflow build my-workflow.ts -o my-workflow.json
+./aivideo validate my-workflow.json
+```
+
+---
+
+## Plugins
+
+A plugin is a directory or npm package with `aivideo.plugin.json` at its root:
+
+```json
+{
+  "id": "example.echo-py",
+  "name": "Example Python nodes",
+  "version": "1.0.0",
+  "engines": { "aivideo": ">=0.2.0" },
+  "ts": "src/index.js",
+  "python": { "module": "aivideo_plugin_echo", "requirements": "requirements.txt" }
+}
+```
+
+```bash
+./aivideo plugin list
+./aivideo plugin install ./plugins/examples/echo-ts     # local dir: copied into data/plugins/
+./aivideo plugin install ./plugins/examples/echo-py
+./aivideo plugin install some-npm-plugin                # npm: --ignore-scripts --prefix data/plugins
+./aivideo plugin remove example.echo-ts
+./aivideo node list                                     # built-ins + plugin nodes
+```
+
+The Plugins page can also install from a source, enable/disable (persisted in `settings.disabledPlugins`), reload and remove. Python plugin bridges stay alive; reload picks up edits without restarting the server.
+
+**TS plugin** (`plugins/examples/echo-ts`):
+
+```js
+export const nodes = [{
+  definition: {
+    type: "example.echo_ts", title: "Echo", category: "Example", version: "1.0.0",
+    inputs: [{ name: "text", type: "text", required: true }],
+    outputs: [{ name: "out", type: "text" }, { name: "length", type: "number" }]
+  },
+  async execute({ inputs }) { return { out: `=> ${inputs.text}`, length: String(inputs.text ?? "").length }; }
+}];
+export default { nodes };
+```
+
+Use `defineNode` / `definePlugin` from `@aivideo/node-sdk` for typing; `runNode(node, { values })` runs one node offline.
+
+**Python plugin** (`plugins/examples/echo-py`, stdlib only):
+
+```python
+from aivideo_nodes import node, ok
+
+@node(
+    "example.python_echo", title="Reverse", category="Example",
+    inputs={"text": {"type": "text", "required": True}},
+    outputs={"reversed": {"type": "text"}, "length": {"type": "number"}},
+)
+def reverse_text(inputs, values, context):
+    context.progress(0.5)
+    context.log("python echo node running")
+    text = str(inputs.get("text", ""))
+    return ok(reversed=text[::-1], length=len(text))
+```
+
+Bridge protocol (NDJSON over stdio, `PROTOCOL_VERSION = 1`): host → plugin `initialize / execute / cancel / shutdown`; plugin → host `progress / log / result / error`. Media is exchanged as files: input `ArtifactRef`s are materialised into the work dir, outputs `{path, mime}` are ingested back into CAS; structured values travel inline as JSON. Plugins with `requirements.txt` get a private venv at `data/plugins/.venvs/<pluginId>/`.
+
+> **Trust boundary**: installing a plugin runs third-party code (same as ComfyUI custom_nodes). There is no sandbox — install only what you trust.
+
+---
+
+## Command line
 
 | Command | Description |
-|---------|-------------|
-| `./aivideo create` | Interactive quick-create (recommended) |
-| `./aivideo serve` | Start the Shot-Wall Workbench web UI (http://127.0.0.1:8787) |
-| `./aivideo generate --brief "..."` | One-line non-interactive generation |
-| `./aivideo generate --brief-file ./brief.txt` | Generate from a brief file |
-| `./aivideo skills list` | Show built-in skills |
-| `./aivideo providers test [--live]` | Validate provider config |
-| `./aivideo render --project <id\|path>` | Re-render an existing project |
-| `./aivideo cleanup --keep-days 7` | Remove expired projects |
-| `./aivideo init` | Manually initialize config (usually automatic) |
+|---|---|
+| `./aivideo serve [--port 8787]` | start the workbench (browser + REST API + SSE) |
+| `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--timeout sec]` | run headless and wait; `--input` accepts `brief.theme=...`, `brief.durationSeconds=20`, `flag=true` |
+| `./aivideo validate <workflow.json>` | validate types / ports / cycles / widget constraints |
+| `./aivideo node list [--q keyword]` | list all nodes (`$remote` = paid, `⇤OUT` = output node) |
+| `./aivideo plugin list\|install <source>\|remove <id>` | plugin management |
+| `./aivideo workflow list\|import <json>\|build <dsl.ts> [-o out.json]` | workflow management |
+| `./aivideo providers test [--profile p] [--live]` | check provider config; `--live` makes a real call |
+| `./aivideo costs` | cost ledger totals and per-provider breakdown |
+| `./aivideo init` | write `aivideo.config.yaml` / `.env.example` when missing |
+| `./aivideo help` | all subcommands with examples |
 
-`create` is a terminal TUI (@clack): arrow keys to choose, Enter to confirm, Ctrl+C to cancel. Leave the first question blank for advanced step-by-step mode; inside text steps type `/back` to revisit the previous question or `/cancel` to abort. A configuration summary (selected models, local vs. remote) is shown before generation starts. Running plain `generate` with no input in a terminal offers to resume an existing project.
+The `./aivideo` script is a thin wrapper: it creates `.env`, builds on demand and picks Docker or host via `AIVIDEO_MODE`.
 
-## Shot-Wall Workbench (Web UI)
+---
 
-```bash
-./aivideo serve          # then open http://127.0.0.1:8787
-```
+## Workbench
 
-A local-first, no-login dark workbench built on the same pipeline the CLI uses:
+After `./aivideo serve`, open `http://127.0.0.1:8787` — no login (see Boundaries):
 
-- **Create (bento)** — brief box with live structured-key chips, built-in skill card gallery, execution mode (auto / guided step-by-step checkpoints) and output mode (video / script-only); pick aspect ratio / language / platform; **drag-and-drop reference images** (png / jpg / webp, ≤20 files, ≤10 MB each — uploaded one request per image, so request size stays flat as you add files; the first shots use them as scene assets)
-- **Pipeline stepper** — ①script → ②assets → ③narration → ④render with a derived progress bar and live SSE logs; guided mode pauses at each checkpoint (script review / shot wall / narration preview / final accept)
-- **Shot wall** — thumbnail-first cards with duration / shot-type / transition / asset badges, per-shot video/image preview and narration audition, inline editing drawer (title / narration / visual prompt / caption / duration / transition — the transition is `cut` or `fade` and only moves the cut point: it never deletes narration audio or generated assets), single-shot regeneration ("retry asset / retry audio"), **drag-handle reordering** (rewrites storyboard, manifest, captions and marks the video stale) and **one-click batch retry** of all failed shots
-- **Delivery** — cinema-style in-browser player (HTTP Range), download, and **Open Folder** which launches Finder/Explorer/xdg-open on the project directory
-- **Workbench ergonomics** — sidebar search + status filters with relative timestamps, log toolbar (keyword filter / follow-bottom toggle / copy-all / expand), shot lightbox, glass toasts and confirm dialogs, hash deep-links (`#/job/<id>`) that survive refresh, a live health light + provider badges, and read-only views for legacy / corrupt project dirs
-- **Resume-safe** — server restart re-queues interrupted jobs; disk artifacts are the single source of truth. Redo and retry run only the target stage (or an explicitly requested range) and stop at its end instead of rolling on through the rest of the chain
+- **Workflow library**: template cards plus user workflows; create, import, delete, run. Templates containing `core.input.brief` open the quick-create form.
+- **Canvas editor** (`#/editor/<id>`): `@xyflow/react` canvas, node palette on the left (categories + search), custom nodes (colour-coded typed ports, inline widgets, media thumbnails, status badges), inspector on the right (values, description, outputs/preview). Validate, save, save-as (built-ins are never overwritten — saving forks a copy), import/export JSON, run to a selected node, cancel, retry failed nodes; a bottom run panel shows node status, progress and logs live (SSE with reconnect backfill).
+- **Runs** (`#/runs/<id>`): history on the left, per-node timeline on the right (cache hits, cost, errors, artifact lightbox/download, live log).
+- **Plugins** (`#/plugins`): install, enable/disable, reload, remove; each plugin lists its nodes.
+- **Settings** (`#/settings`): provider per capability for the active profile, key entry (written to `data/secrets.env`), connectivity tests, run concurrency, monthly budget gate, cost summary.
+- A health light in the header polls `/api/healthz`.
 
-### Keyboard shortcuts
+---
 
-| Key | Action |
-|-----|--------|
-| `N` | New project (go to the create page) |
-| `/` | Focus the sidebar search box |
-| `?` | Open the shortcuts cheat-sheet |
-| `Esc` | Close the top-most overlay (lightbox / sheet / dialog) |
-| `⌘`/`Ctrl` + `Enter` | Submit the create form |
-| `←` / `→` | Previous / next shot inside the lightbox |
+## Providers and configuration
 
-Notes:
+`aivideo.config.yaml` declares `providers` and `profiles`; each capability (`text / image / video / speech / music / vision`) maps to one provider per profile, and `defaults.profile` names the default (auto-inferred from available API keys when unset).
 
-- The server binds `127.0.0.1` only and has **no authentication** — intended for local / self-hosted LAN use, do not expose it publicly. Override with `AIVIDEO_SERVER_HOST` / `AIVIDEO_SERVER_PORT`.
-- Automatic cleanup is **off by default**. Set `AIVIDEO_RETENTION_DAYS=<days>` to delete project directories whose last write is older than that; jobs that are queued, running, or waiting at a checkpoint are never removed. The server sweeps once at startup and every 6 hours. `./aivideo cleanup --keep-days <days>` does the same on demand.
-- In Docker (`docker compose up server`, image `aivideo-agent:local`), `AIVIDEO_CONTAINER=1` makes Open Folder degrade gracefully: the UI shows the host path (`./project/<id>` on the mounted volume) to open manually.
-- Without `ffmpeg`, script/storyboard/audio artifacts still work end-to-end; only the render stage fails with a clear error (use script mode or install ffmpeg / use Docker).
-- Dev mode with hot reload: `pnpm dev:server` (API) + `pnpm dev:web` (Vite UI on :5173, proxying `/api`).
+- Built in: `local-rule-text`, `local-say` (macOS `say`), `noop-image`, `noop-video`, `local-library-music` (reads `assets/bgm-library/`, says so when empty); remote OpenAI-compatible text/image/vision (OpenAI, DashScope, Volcengine), Volcengine Seedance video and Ark TTS.
+- `vision` powers `core.judge.vlm`; `openai-vision` and `volcengine-vision` ship in the default config.
+- Video requests support `audio: "native"` (Seedance 2.0 native audio), reference-image characters (`reference_image`, up to 9), and explicit first/last frames.
+- Providers return `usage` and optional `pricing`; the cost ledger uses them, and `remote` nodes pass the budget gate first (`settings.budgetUsd`, month-to-date, `<=0` unlimited).
 
-### API surface
+Environment variables are in [`.env.example`](./.env.example): `OPENAI_API_KEY / OPENAI_MODEL / OPENAI_IMAGE_MODEL / OPENAI_VISION_MODEL`, `DASHSCOPE_*`, `ARK_API_KEY / ARK_MODEL / ARK_IMAGE_MODEL / ARK_VIDEO_MODEL / ARK_VISION_MODEL`, `ARK_TTS_APP_ID / ARK_TTS_ACCESS_KEY / ARK_TTS_VOICE`.
 
-| Endpoint | Purpose |
-|----------|---------|
-| `POST /api/projects` | Create job (`briefText`, `uploadId` — see the three upload rows below — `bgmUploadId`, `dialogue`, `mode`, `generationMode`, `skill`, `durationSeconds`, `aspectRatio`, `language`, `platform`, `providerProfile`) |
-| `POST /api/uploads` | Open a reference-image upload session; returns `uploadId` / `maxImages` (20) / `maxBytes` (10 MB) |
-| `PUT /api/uploads/:uploadId/:index` | Upload reference image `index` (0-based, must be contiguous); the body is the raw image bytes, ≤10 MB per request |
-| `PUT /api/uploads/:uploadId/bgm` | Upload background music into the session (raw audio bytes, ≤20 MB); the create request consumes it via `bgmUploadId` — `PUT /:id/bgm` is already 409 once the job exists |
-| `GET` / `DELETE /api/uploads/:uploadId` | Inspect received images / discard the session (idle sessions are swept after 24 h) |
-| `GET /api/projects` / `GET /api/projects/:id` | List / inspect jobs + legacy project dirs |
-| `DELETE /api/projects/:id` / `POST /api/projects/:id/cancel` | Remove / cancel |
-| `PUT` / `DELETE /api/projects/:id/bgm` | Replace / clear the project's background music (overwrite-style; clearing is idempotent) |
-| `GET /api/projects/:id/events` | SSE stream (status + logs, `Last-Event-ID` replay) |
-| `POST /api/projects/:id/review` | Checkpoint decision: `approve` / `cancel` / `redo-stage` |
-| `PUT /api/projects/:id/artifacts/script` · `PUT /api/projects/:id/shots/:shotId` | Inline edits (invalidation matrix applied automatically) |
-| `PUT /api/projects/:id/shots/order` | Reorder shots (`shotIds` permutation; rewrites storyboard/manifest/captions/script, marks video stale) |
-| `POST /api/projects/:id/shots/:shotId/retry` | Single-shot retry: `target: asset` or `audio` |
-| `POST /api/projects/:id/shots/retry-batch` | Batch retry (explicit `shotIds` or default: every shot with no assets) — one re-queue of the assets stage, which finishes there and leaves the video marked stale |
-| `POST /api/projects/:id/rerender` | Re-queue render |
-| `GET /api/projects/:id/file?path=` · `GET /api/projects/:id/video` · `GET /api/projects/:id/input-image?index=` | Sandboxed artifact preview / Range video stream / uploaded reference image |
-| `POST /api/projects/:id/open-folder` | Open project dir in the host file manager |
-| `GET /api/healthz` · `GET /api/skills` · `GET /api/summary` | Liveness · skill cards · active providers/defaults |
+BGM library: drop tracks into `assets/bgm-library/` (the directory and its README are tracked, the audio itself is not).
 
-Static assets are served with cache headers: `index.html` is `no-cache`, hashed bundles under `assets/` are `immutable` — a UI update never leaves a stale shell behind.
+---
 
-## Structured Brief Input
+## Quality / compliance / cost
 
-`--brief` and `create` both accept structured briefs (Chinese & English keys):
+- `core.media.qc`: ffmpeg `blackdetect` / `silencedetect` + duration, emitted as structured `qc` diagnostics (warnings only).
+- `core.judge.vlm`: frame sampling + vision scoring; logged as skipped when no vision provider is configured, never silently passed.
+- `core.moderation.check`: text moderation.
+- `core.deliver.package`: enforces source attribution and writes `deliverable.json` (AIGC label, source table, `script.md`).
+- Audit chain: `runs → node_executions → artifacts(provenance) → costs`.
 
-```
-Theme: Summer sunscreen spray; Content: lightweight, non-greasy; Aspect: 9:16; Duration: 30s
-```
+---
 
-Free-form descriptions also work. Images can be passed via `--images`, uploaded during `create`, or dragged into the workbench create page.
+## API summary
 
-### User-supplied dialogue
+`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`, `GET|PUT|DELETE /api/workflows/:id`, `POST /api/workflows/validate|import`, `GET /api/workflows/:id/export` · `GET|POST /api/runs`, `GET /api/runs/:id`, `GET /api/runs/:id/events` (SSE), `POST /api/runs/:id/cancel|retry`, `DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]` (Range streaming), `POST /api/uploads` · `GET /api/plugins`, `POST /api/plugins/install`, `POST /api/plugins/:id/reload|toggle`, `DELETE /api/plugins/:id` · `GET /api/providers`, `POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
 
-Write your lines under a `dialogue:` / `台词：` key and they are used **verbatim** — every punctuation mark, space and line break is preserved, and the AI is never allowed to rewrite, shorten or reorder them. The block always runs to the end of the brief, so it can contain `;`, `；` and newlines without being mistaken for key/value separators:
+---
 
-```
-Theme: Summer sunscreen spray; Aspect: 9:16; Duration: 30s
-台词：这瓶防晒，我用了三年。
-出门前十五分钟，涂满一整枚硬币的量；
-别心疼，晒黑更心疼。
-```
-
-Every line lands in `script.json` with `src: "user"`. If the model paraphrases one, it is replaced with your exact wording; if it drops one, that line is put back — no line you wrote can go missing from the finished video. Lines are split on sentence-ending punctuation and newlines only, and are never trimmed internally. The same text can be passed as `--dialogue "…"` on the CLI or as `dialogue` in the `POST /api/projects` body.
-
-Scenes without dialogue (or with no `dialogue` at all) behave exactly as before — `lines` is simply absent from the scene, and `narration` remains the voiceover.
-
-## Deployment
-
-<details>
-<summary>Option 1: Docker (recommended)</summary>
-
-Use Docker for both local development and normal usage. The host only needs Docker Desktop; Node.js, Python, and ffmpeg are provided by the image.
+## Development
 
 ```bash
-# First run: creates .env, builds the image, and starts interactive creation
-./aivideo create
+pnpm install
+pnpm build                          # per-package tsc + vite build
+
+pnpm --filter @aivideo/server dev   # tsx watch-mode server
+pnpm --filter @aivideo/web dev      # Vite dev server (proxies /api to 8787)
+# or directly: node apps/cli/dist/index.js …; node apps/server/dist/index.js
 ```
 
-For remote models, edit `.env` first:
+Dependency order (bottom-up): `shared → core → {graph, providers} → {node-sdk, plugins-core} → plugin-host → server → cli`; `web` only talks to the API.
 
-```env
-# Volcengine Ark example
-ARK_API_KEY=your-key
-ARK_MODEL=doubao-seed-2-0-pro-260215
-ARK_IMAGE_MODEL=doubao-seedream-4-0-250828
-ARK_VIDEO_MODEL=doubao-seedance-1-0-pro-250528
-```
+---
 
-> With an image model configured (like the Ark Seedream above), video mode generates real scene images for each storyboard shot instead of falling back to title cards.
-> With a video model configured as well (like the Ark Seedance above), video mode generates real motion clips per shot instead of static scene images.
+## Boundaries and non-goals
 
-Common Docker runs:
+- **No auth, single user**: the server binds `127.0.0.1` by default; no login or multi-tenancy in this phase (the API keeps `workspace_id`, always `local`). Do not expose it publicly.
+- **No plugin sandbox**: TS plugins run in-process, Python plugins spawn child processes as your user.
+- **No test suite in this phase** (a project decision; to be added in later waves).
+- Distributed multi-machine scheduling and cloud hosting are out of scope.
 
-```bash
-# Interactive video creation
-./aivideo create
-
-# Non-interactive video generation
-./aivideo generate --brief "Theme: Summer sunscreen spray; Duration: 30s"
-
-# Test configured providers
-./aivideo providers test --live
-
-# Force Docker even if Node.js is installed on the host
-AIVIDEO_MODE=docker ./aivideo create
-```
-
-You can also call Docker Compose directly:
-
-```bash
-docker compose build
-docker compose run --rm aivideo create
-docker compose run --rm aivideo generate --brief "Theme: Summer sunscreen spray; Duration: 30s"
-```
-
-The launcher auto-builds on first run or when Docker files change. After the first successful setup, repeated commands run directly.
-
-- Container includes ffmpeg / Node.js / Python
-- `project/` mounted from host
-- `.env` is injected through Docker Compose; `aivideo.config.yaml` is baked into the image, and `./aivideo` rebuilds automatically when it changes
-- Final videos are written to `project/<project-id>/output/final.mp4`
-
-</details>
-
-<details>
-<summary>Option 2: Host-level</summary>
-
-Ensure Node.js 20.19+ (22.12+ recommended), pnpm, Python 3, and ffmpeg are installed, then:
-
-```bash
-./aivideo create
-```
-
-The script auto-runs `pnpm install && pnpm build` on first use and auto-runs `init`.
-
-Manual alternative:
-
-```bash
-pnpm install && pnpm build
-pnpm cli create
-```
-
-</details>
-
-<details>
-<summary>Option 3: Single Linux server</summary>
-
-Recommended: 4 vCPU / 8 GB RAM / SSD / stable outbound network.
-
-```bash
-# Clone repo, edit .env
-./aivideo providers test --live
-./aivideo generate --brief "Theme: AI office assistant; Duration: 30s"
-```
-
-Schedule via cron or CI.
-
-</details>
-
-<details>
-<summary>Advanced flags</summary>
-
-- `--no-persist-artifacts`: remove brief.json / script.md / storyboard.json after generation
-- `--cleanup-after-render`: remove audio, captions, and temp render files after export
-- `--dry-run`: generate script and storyboard without rendering the final video
-- `--gpu`: enable GPU-accelerated video encoding (auto-detects hardware encoder)
-- `--provider-profile <name>`: select a provider profile; when multiple API keys are filled, use it to force `default|openai|china|volcengine`
-- `.env` `OPENAI_MODEL` / `DASHSCOPE_MODEL` / `ARK_MODEL` switches the matching text model, for example `ARK_MODEL=doubao-seed-2-0-pro-260215`
-- `.env` `OPENAI_IMAGE_MODEL` / `DASHSCOPE_IMAGE_MODEL` / `ARK_IMAGE_MODEL` switches the matching image model, for example `ARK_IMAGE_MODEL=doubao-seedream-4-0-250828` — when the active profile has a real image model, video mode generates scene images for every shot instead of using title cards
-- `.env` `ARK_VIDEO_MODEL` switches the Ark Seedance video model, for example `ARK_VIDEO_MODEL=doubao-seedance-1-0-pro-250528` — when the active profile has a real video model, video mode generates motion clips per shot instead of static scene images
-- Env var `AIVIDEO_MODE=docker|host` forces the launcher's runtime mode
-
-</details>
-
-## GPU Acceleration
-
-The render pipeline supports GPU-accelerated video encoding via ffmpeg hardware encoders. When enabled, the system auto-detects the best available encoder for your platform:
-
-| Platform | Encoder | Requirement |
-|----------|---------|-------------|
-| macOS | `h264_videotoolbox` | Apple Silicon or Intel with VideoToolbox |
-| Linux (NVIDIA) | `h264_nvenc` | NVIDIA GPU + CUDA drivers |
-| Linux (Intel/AMD) | `h264_vaapi` | VA-API compatible GPU + drivers |
-| Windows | `h264_nvenc` / `h264_amf` | NVIDIA or AMD GPU + drivers |
-
-**Enable GPU per command:**
-
-```bash
-./aivideo generate --brief "Theme: Summer sunscreen spray" --gpu
-./aivideo render --project <id> --gpu
-```
-
-**Enable GPU by default** in `aivideo.config.yaml`:
-
-```yaml
-defaults:
-  gpu: true
-```
-
-> If `--gpu` is enabled but no hardware encoder is detected, the system falls back to `libx264` (CPU) automatically with a warning.
-
-## Render Reliability
-
-The renderer validates the render manifest before starting ffmpeg work and checks the final output with `ffprobe`.
-When possible, non-critical failures are downgraded so the project can still export a usable video:
-
-- Hardware encoding failure falls back to `libx264`
-- Reference images are normalized to temporary PNG files before clip rendering
-- Invalid or unreadable narration audio is replaced with silence
-- Invalid image or audio clips fall back to silent title cards
-- Concat stream-copy failure retries with re-encoding
-- Subtitle burn-in failure keeps the video without burned subtitles
-- BGM mixing failure keeps the video without BGM
-- Final output is checked for video stream, duration, and expected resolution
-
-## Background Music
-
-BGM resolves in one place, at the end of the `audio` stage, and never fails the film:
-
-1. **Your upload wins.** A track uploaded at create time (`bgmUploadId`) or later via `PUT /api/projects/:id/bgm` becomes `audio/bgm.<ext>` and is used as-is — no provider is consulted.
-2. **Otherwise the music provider picks a track by `bgmStyle`.** The built-in `local-library-music` provider searches `assets/bgm-library/` (see that folder's README for the matching rules and how to point it elsewhere with `baseURL`). Tracks keep their own extension, so a `.wav` library item lands as `audio/bgm.wav`.
-3. **Otherwise the film has no BGM, and the UI says so.** The delivery panel shows "本片无 BGM" instead of staying silent about it; the renderer simply finds no track and mixes nothing.
-
-Provider failures are logged (`BGM 获取失败…本片无 BGM`) rather than raised — narration and picture are the film. The BGM file is part of the render fingerprint, so changing or removing it marks the video stale; the renderer loops short tracks with `-stream_loop -1`, and the audio stage warns in the log when a track is under half the film length.
-
-## Security Notes
-
-- API keys are read from `.env` only — never commit them
-- Remote provider `baseURL` values are restricted to trusted hosts by default; custom gateways require `allowCustomBaseURL: true` in `aivideo.config.yaml`
-- Input images: png / jpg / jpeg / webp, max 10 MB each
-- Default workload limits on duration and image count
-
-## Runtime Boundaries
-
-- Optimized for short-form video and image-based assembly
-- Long videos follow `script → storyboard → segmented assets → local composition`
-- Without remote models, the system still produces copy, storyboard, subtitles, and render structure
-- No automatic publishing to Douyin, WeChat Channels, Bilibili, or other platforms
+The old four-stage pipeline (`project/` artifacts, the CLI's `create/generate/render`, old `apps/server/jobs/*` and the shot wall) was rewritten away on this branch; old `project/` samples are no longer read by the server and can be deleted.

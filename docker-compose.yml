@@ -1,4 +1,5 @@
 services:
+  # 一次性 CLI：./aivideo run / validate / node list / plugin list ...
   aivideo:
     build:
       context: .
@@ -15,7 +16,13 @@ services:
     environment:
       AIVIDEO_CONTAINER: "1"
     volumes:
-      - ./project:/app/project
+      # 平台运行数据全部落 ./data：SQLite、CAS、已安装插件、设置页写入的 secrets.env
+      - ./data:/app/data
+      # 内置工作流模板与示例插件：容器内可读；新增/修改模板直接改宿主机文件，重启服务即同步
+      - ./workflows:/app/workflows
+      - ./plugins/examples:/app/plugins/examples:ro
+      # BGM 素材库按需挂载（目录不存在时 compose 会自动建空目录）
+      - ./assets/bgm-library:/app/assets/bgm-library:ro
 
   # 常驻工作台服务：容器内监听 0.0.0.0，仅映射到宿主 127.0.0.1（本机使用，无鉴权）。
   server:
@@ -35,5 +42,8 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
-      - ./project:/app/project
+      - ./data:/app/data
+      - ./workflows:/app/workflows
+      - ./plugins/examples:/app/plugins/examples:ro
+      - ./assets/bgm-library:/app/assets/bgm-library:ro
     restart: unless-stopped

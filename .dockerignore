@@ -1,12 +1,15 @@
 .git
 .gitignore
+.aivideo
 node_modules
 dist
 coverage
 .DS_Store
 .env
 .venv
+project
 projects
+data
 *.log
 __pycache__
-.aivideo
+docs

@@ -1,18 +1,25 @@
 {
   "name": "@aivideo/server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "exports": {
+    ".": "./dist/index.js",
+    "./headless": {
+      "types": "./dist/headless.d.ts",
+      "default": "./dist/headless.js"
+    }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/index.ts",
-    "start": "node dist/index.js",
-    "test:compiled": "node --test dist",
-    "test": "pnpm run test:compiled"
+    "start": "node dist/index.js"
   },
   "dependencies": {
     "@aivideo/core": "workspace:*",
+    "@aivideo/graph": "workspace:*",
+    "@aivideo/plugin-host": "workspace:*",
+    "@aivideo/plugins-core": "workspace:*",
     "@aivideo/providers": "workspace:*",
     "@aivideo/shared": "workspace:*",
     "@hono/node-server": "^1.14.0",

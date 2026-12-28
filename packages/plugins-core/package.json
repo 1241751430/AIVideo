@@ -1,0 +1,26 @@
+{
+  "name": "@aivideo/plugins-core",
+  "version": "0.2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@aivideo/core": "workspace:*",
+    "@aivideo/graph": "workspace:*",
+    "@aivideo/node-sdk": "workspace:*",
+    "@aivideo/providers": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.2",
+    "typescript": "^5.8.3"
+  }
+}

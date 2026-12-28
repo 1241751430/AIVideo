@@ -163,15 +163,35 @@ const DEFAULT_CONFIG: AppConfig = {
       baseURL: "https://ark.cn-beijing.volces.com/api/v3",
       apiKeyEnv: "ARK_API_KEY",
       modelEnv: "ARK_VIDEO_MODEL",
-      model: "doubao-seedance-1-0-pro-250528",
-      // 与 aivideo.config.yaml 保持同一份默认：分辨率随请求体显式下发，不吃模型默认档。
-      // 换 2.0 fast/mini 时这里要一起改成 480p/720p，否则 API 会拒绝而不是降级。
+      model: "doubao-seedance-2-0-pro",
+      // 2.x 系列支持参考图角色与原生音频：默认档不再停在 1.0 的「首帧/尾帧」旧范式。
       extraBody: { resolution: "1080p" },
-      // 1.0 pro 只认首帧/尾帧，不认参考图角色；把默认值写出来是为了让「换到 2.5 系列要改什么」一目了然——
-      // 换模型时必须同时把这里改成 reference_image，否则用户图会被当成尾帧，镜头结尾硬切到一张不相干的画。
-      referenceImageRole: "first_frame",
-      maxReferenceImages: 2,
-      description: "火山引擎 Ark Seedance 视频模型（异步任务）"
+      referenceImageRole: "reference_image",
+      maxReferenceImages: 9,
+      nativeAudio: true,
+      description: "火山引擎 Ark Seedance 视频模型（异步任务，支持参考图角色与原生音频）"
+    },
+    "openai-vision": {
+      type: "openai-vision",
+      capability: "vision",
+      vendor: "openai",
+      enabled: true,
+      baseURL: "https://api.openai.com/v1",
+      apiKeyEnv: "OPENAI_API_KEY",
+      modelEnv: "OPENAI_VISION_MODEL",
+      model: "gpt-4.1-mini",
+      description: "OpenAI 兼容视觉理解模型（分镜评审 / 抽帧打分）"
+    },
+    "volcengine-vision": {
+      type: "openai-vision",
+      capability: "vision",
+      vendor: "volcengine",
+      enabled: true,
+      baseURL: "https://ark.cn-beijing.volces.com/api/v3",
+      apiKeyEnv: "ARK_API_KEY",
+      modelEnv: "ARK_VISION_MODEL",
+      model: "doubao-seed-2-0-pro-260215",
+      description: "火山引擎 Ark 视觉理解模型（分镜评审 / 抽帧打分）"
     },
     "volcengine-speech": {
       type: "ark-tts-speech",
@@ -199,7 +219,8 @@ const DEFAULT_CONFIG: AppConfig = {
       image: "openai-image",
       video: "noop-video",
       speech: "local-say",
-      music: "local-library-music"
+      music: "local-library-music",
+      vision: "openai-vision"
     },
     china: {
       text: "aliyun-text",
@@ -215,7 +236,8 @@ const DEFAULT_CONFIG: AppConfig = {
       // 默认走火山语音：缺 ARK_TTS_* 凭据时 ArkTTSSpeechProvider 会自己降级到本地 say，
       // 所以不必等用户「开通后再改配置」——配好密钥即自动生效。
       speech: "volcengine-speech",
-      music: "local-library-music"
+      music: "local-library-music",
+      vision: "volcengine-vision"
     }
   }
 };
@@ -455,7 +477,7 @@ export function validateConfig(config: AppConfig): string[] {
   }
 
   for (const [id, provider] of Object.entries(config.providers)) {
-    if (provider.type === "openai-compatible" || provider.type === "openai-compatible-image" || provider.type === "ark-seedance-video" || provider.type === "ark-tts-speech") {
+    if (provider.type === "openai-compatible" || provider.type === "openai-compatible-image" || provider.type === "openai-vision" || provider.type === "ark-seedance-video" || provider.type === "ark-tts-speech") {
       if (!provider.baseURL) {
         warnings.push(`Provider "${id}" (${provider.type}) is missing baseURL.`);
       }
@@ -475,17 +497,19 @@ const DEFAULT_ENV_TEMPLATE = `# OpenAI
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4.1-mini
 OPENAI_IMAGE_MODEL=gpt-image-1
+OPENAI_VISION_MODEL=gpt-4.1-mini
 
 # 阿里 DashScope
 DASHSCOPE_API_KEY=
 DASHSCOPE_MODEL=qwen-plus
 DASHSCOPE_IMAGE_MODEL=wan2.2-t2i-flash
 
-# 火山引擎 Ark
+# 火山引擎 Ark（视频默认走 Seedance 2.0：原生音频 + 参考图角色）
 ARK_API_KEY=
 ARK_MODEL=doubao-seed-2-0-pro-260215
 ARK_IMAGE_MODEL=doubao-seedream-4-0-250828
-ARK_VIDEO_MODEL=doubao-seedance-1-0-pro-250528
+ARK_VIDEO_MODEL=doubao-seedance-2-0-pro
+ARK_VISION_MODEL=doubao-seed-2-0-pro-260215
 
 # 火山引擎 语音合成（语音技术控制台，与 Ark 密钥不通用）
 ARK_TTS_APP_ID=

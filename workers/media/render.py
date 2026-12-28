@@ -693,6 +693,7 @@ def build_clip_command(
     video_encoder: str = "libx264",
     asset_kind: str = "image",
     transition: str = "fade",
+    envelope_path: str | None = None,
 ) -> list[str]:
     """
     功能：根据素材类型（视频/图片/标题卡）构建单个分镜片段的渲染 ffmpeg 命令；transition 决定镜尾是否淡出
@@ -701,6 +702,9 @@ def build_clip_command(
     has_video_asset = asset_kind == "video" and bool(image_path and os.path.exists(image_path))
     has_image = (not has_video_asset) and bool(image_path and os.path.exists(image_path))
     has_audio = bool(audio_path and os.path.exists(audio_path))
+    # 原生音频：视频模型直接带声（对白口型同步）且没有单独配音时，保留片段自身的音轨，
+    # 不再用 anullsrc 静音覆盖它。有单独 TTS 时仍以 TTS 为准。
+    has_envelope = bool(envelope_path and os.path.exists(envelope_path))
 
     if has_video_asset:
         # Loop the generated clip so a short clip still fills the shot's
@@ -742,7 +746,11 @@ def build_clip_command(
             f"color=c=0x101826:s={width}x{height}:d={duration}",
         ]
 
-    if has_audio:
+    native_audio = has_video_asset and not has_audio and has_envelope
+    if native_audio:
+        # 原生音频：把带声的视频作第二输入（-i envelope_path），取其音轨；视频仍取输入 0 的循环流。
+        command.extend(["-i", envelope_path])
+    elif has_audio:
         # Cap the narration input at the planned duration so the output can
         # reach exactly -t without -shortest ending it early when the clip
         # loops; when narration is shorter than the shot, the (video-less)
@@ -791,7 +799,20 @@ def build_clip_command(
     # the concatenated total matches the SRT. The title-card branch has no such
     # asset and keeps -shortest (both its streams are already duration-bound).
     has_visual_asset = has_video_asset or has_image
-    if has_visual_asset and has_audio:
+    if native_audio:
+        command.extend(
+            [
+                "-af",
+                "apad",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-t",
+                duration,
+            ]
+        )
+    elif has_visual_asset and has_audio:
         command.extend(
             [
                 "-af",
@@ -973,14 +994,16 @@ def make_clip(project_dir: Path, work_dir: Path, shot: dict, width: int, height:
     # 缺省按 fade：老清单没有 transition 字段，成片必须与升级前逐帧一致。
     transition = shot.get("transition") or "fade"
     errors: list[str] = []
+    # 原生音频标记：视频素材自带音轨（生成节点写入 manifest 的 nativeAudio 标记）。
+    envelope_path = image_path if (asset_kind == "video" and shot.get("nativeAudio")) else None
     try:
-        run(build_clip_command(clip_path, width, height, duration, title, image_path, audio_path, video_encoder, asset_kind, transition))
+        run(build_clip_command(clip_path, width, height, duration, title, image_path, audio_path, video_encoder, asset_kind, transition, envelope_path))
         return clip_path
     except RuntimeError as exc:
         errors.append(str(exc))
     if video_encoder != "libx264":
         try:
-            run(build_clip_command(clip_path, width, height, duration, title, image_path, audio_path, "libx264", asset_kind, transition))
+            run(build_clip_command(clip_path, width, height, duration, title, image_path, audio_path, "libx264", asset_kind, transition, envelope_path))
             return clip_path
         except RuntimeError as exc:
             errors.append(str(exc))
@@ -1026,7 +1049,7 @@ def _merge_shot_input(entry: object, states: dict) -> object:
     recorded = states.get(shot_id) if isinstance(shot_id, str) else None
     state = recorded if isinstance(recorded, dict) else {}
     shot["assetKind"] = state.get("assetKind") or "generated-card"
-    for key in ("assetPath", "audioPath"):
+    for key in ("assetPath", "audioPath", "nativeAudio"):
         if key in state:
             shot[key] = state[key]
     return shot

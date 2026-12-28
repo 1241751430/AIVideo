@@ -135,21 +135,41 @@ providers:
     baseURL: https://ark.cn-beijing.volces.com/api/v3
     apiKeyEnv: ARK_API_KEY
     modelEnv: ARK_VIDEO_MODEL
-    model: doubao-seedance-1-0-pro-250528
+    model: doubao-seedance-2-0-pro
     # 分辨率写死在 extraBody 里，请求体里就一定有值，不依赖模型的默认档。
-    # 注意：字段会原样并入建任务请求体，改模型时必须同步改这里——
-    # 2.0 fast/mini 只接受 480p/720p，写 1080p 会被 API 直接拒绝（不是静默降级）。
     extraBody:
       resolution: "1080p"
-    # 1.0 pro 只认首帧/尾帧，不认 reference_image。把默认值显式写出来，是为了让「换到 2.5 系列要改什么」
-    # 一眼可见：换模型时必须同时把这里改成 reference_image，否则用户图会被当成尾帧——
-    # 镜头结尾硬切到一张不相干的画，比干脆不用这张图更糟。
-    referenceImageRole: first_frame
-    maxReferenceImages: 2
-    description: 火山引擎 Ark Seedance 视频模型（异步任务）
+    # 2.x 支持角色参考图与原生音频：对白镜头可以直接由视频模型生成带声音的口型画面。
+    # 仍可按需切回 1.0（把下面两项改回 first_frame / 2）。
+    referenceImageRole: reference_image
+    maxReferenceImages: 9
+    nativeAudio: true
+    description: 火山引擎 Ark Seedance 视频模型（异步任务，参考图角色 + 原生音频）
 
   # 火山引擎语音合成：需在「语音技术」控制台单独开通，appid/access token 与 Ark 密钥不通用。
   # volcengine profile 默认已选中它；缺这两个凭据时提供者自动降级回本地 say 配音（不会静默静音）。
+  openai-vision:
+    type: openai-vision
+    capability: vision
+    vendor: openai
+    enabled: true
+    baseURL: https://api.openai.com/v1
+    apiKeyEnv: OPENAI_API_KEY
+    modelEnv: OPENAI_VISION_MODEL
+    model: gpt-4.1-mini
+    description: OpenAI 兼容视觉理解模型（分镜评审 / 抽帧打分）
+
+  volcengine-vision:
+    type: openai-vision
+    capability: vision
+    vendor: volcengine
+    enabled: true
+    baseURL: https://ark.cn-beijing.volces.com/api/v3
+    apiKeyEnv: ARK_API_KEY
+    modelEnv: ARK_VISION_MODEL
+    model: doubao-seed-2-0-pro-260215
+    description: 火山引擎 Ark 视觉理解模型（分镜评审 / 抽帧打分）
+
   volcengine-speech:
     type: ark-tts-speech
     capability: speech
@@ -176,6 +196,7 @@ profiles:
     video: noop-video
     speech: local-say
     music: local-library-music
+    vision: openai-vision
 
   china:
     text: aliyun-text
@@ -192,3 +213,4 @@ profiles:
     # 所以这里不需要按「有没有开通」来回切换——开通后配好密钥即自动生效。
     speech: volcengine-speech
     music: local-library-music
+    vision: volcengine-vision

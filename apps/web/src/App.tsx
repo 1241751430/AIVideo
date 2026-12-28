@@ -1,144 +1,144 @@
 /**
  * @file App.tsx
  * @author zhangbaohong
- * @date 2026-10-08
- * @description 工作台根组件：玻璃顶栏（品牌+服务/模型状态）+ 左侧项目历史 + 右侧「创建 / 任务详情 / 旧项目只读」视图切换，持有 skills/summary/healthz 启动数据并驱动列表轮询刷新；挂 hash 路由（#/job/<id> 可分享可前进后退）、全局快捷键（N/／/?/Esc）与速查表浮层。
+ * @date 2026-12-28
+ * @description 工作台根组件：顶栏（品牌 + 导航 + 健康灯）+ 四个视图（工作流库 / 画布编辑器 / 运行记录 / 插件 / 设置）的 hash 路由切换；加载节点定义与健康状态。
  * @see https://github.com/1241751430/AIVideo.git
  */
 import { useCallback, useEffect, useState } from "react";
-import { Keyboard, Plus } from "lucide-react";
-import type { ProjectListItem, SkillCard, SummaryResponse } from "@aivideo/shared";
-import { api } from "./api";
-import CreateCard from "./components/CreateCard";
-import LegacyProjectView from "./components/LegacyProjectView";
-import ProjectList from "./components/ProjectList";
-import ShortcutsSheet from "./components/ShortcutsSheet";
-import Skeleton from "./components/Skeleton";
-import TaskView from "./components/TaskView";
-import TopBar from "./components/TopBar";
-import { useHashRoute } from "./hooks/useHashRoute";
-import { useShortcuts } from "./hooks/useShortcuts";
+import { api, type NodeDefinition } from "./api";
+import EditorPage from "./EditorPage";
+import HomePage from "./HomePage";
+import PluginsPage from "./PluginsPage";
+import RunsPage from "./RunsPage";
+import SettingsPage from "./SettingsPage";
+import { ToastProvider } from "./ui";
+
+type Page = "home" | "editor" | "runs" | "plugins" | "settings";
 
 /**
- * @author zhangbaohong  @date 2026-10-08  @see https://github.com/1241751430/AIVideo.git
- * 功能：根组件——加载系统摘要/模板卡/健康告警，轮询项目列表，按 hash 路由管理选中任务并渲染创建/详情/旧项目只读视图。
+ * 功能：解析 hash 路由：#/editor/<workflowId>、#/runs/<runId>、#/plugins、#/settings、默认 home。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
  */
-export default function App() {
-  const [summary, setSummary] = useState<SummaryResponse | null>(null);
-  const [skills, setSkills] = useState<SkillCard[]>([]);
-  const [projects, setProjects] = useState<ProjectListItem[]>([]);
-  const { selectedId, select } = useHashRoute();
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [listLoaded, setListLoaded] = useState(false);
-  const [serviceOk, setServiceOk] = useState(true);
-  const [warnings, setWarnings] = useState<string[]>([]);
+function parseHash(): { page: Page; id: string | null } {
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  const [page, ...rest] = hash.split("/");
+  const id = rest.length > 0 ? decodeURIComponent(rest.join("/")) : null;
+  switch (page) {
+    case "editor":
+      return { page: "editor", id };
+    case "runs":
+      return { page: "runs", id };
+    case "plugins":
+      return { page: "plugins", id: null };
+    case "settings":
+      return { page: "settings", id: null };
+    default:
+      return { page: "home", id: null };
+  }
+}
+
+/**
+ * 功能：应用根：管理节点定义/健康状态与 hash 路由，按页面渲染对应视图。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function Shell() {
+  const [route, setRoute] = useState(parseHash());
+  const [nodes, setNodes] = useState<NodeDefinition[]>([]);
+  const [health, setHealth] = useState<{ ok: boolean; version: string; nodes: number; plugins: number } | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const bump = useCallback(() => setRefreshKey((value) => value + 1), []);
 
   useEffect(() => {
-    api.summary().then(setSummary).catch(() => undefined);
-    api.skills().then((res) => setSkills(res.skills)).catch(() => undefined);
-    api
-      .healthz()
-      .then((res) => {
-        setWarnings(res.warnings ?? []);
-        setServiceOk(true);
-      })
-      .catch(() => setServiceOk(false));
+    const onHash = (): void => setRoute(parseHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const refreshProjects = useCallback((): void => {
-    api
-      .listProjects()
-      .then((res) => {
-        setProjects(res.projects);
-        setLoadError(null);
-        setServiceOk(true);
-        setListLoaded(true);
-      })
-      .catch((err: Error) => {
-        setLoadError(err.message);
-        setServiceOk(false);
-      });
+  const loadNodes = useCallback(() => {
+    api.nodes().then((res) => setNodes(res.nodes)).catch(() => undefined);
+    api.healthz().then((res) => setHealth(res)).catch(() => setHealth(null));
   }, []);
 
   useEffect(() => {
-    refreshProjects();
-    const timer = window.setInterval(refreshProjects, 5000);
+    loadNodes();
+  }, [loadNodes, refreshKey]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      api.healthz().then(setHealth).catch(() => setHealth(null));
+    }, 8000);
     return () => window.clearInterval(timer);
-  }, [refreshProjects]);
+  }, []);
 
-  const handleCreated = useCallback(
-    (jobId: string): void => {
-      select(jobId);
-      refreshProjects();
-    },
-    [refreshProjects, select]
-  );
-
-  const handleDeleted = useCallback((): void => {
-    select(null);
-    refreshProjects();
-  }, [refreshProjects, select]);
-
-  useShortcuts({
-    onNew: () => select(null),
-    onSearch: () => document.querySelector<HTMLInputElement>(".search-box input")?.focus(),
-    onHelp: () => setSheetOpen((v) => !v),
-    onEscape: () => setSheetOpen(false)
-  });
-
-  // 选中项类型决定视图：任务走 TaskView；旧项目/损坏项走只读视图；
-  // hash 深链首帧先等列表（否则旧项目 id 会瞬时误挂任务引擎打开 SSE）；
-  // 新建任务在列表轮询追上之前查不到条目，按任务视图处理（GET /:id 很快可用）。
-  const selected = selectedId ? projects.find((p) => p.projectId === selectedId) ?? null : null;
-  const waitingList = selectedId !== null && !selected && !listLoaded && !loadError;
+  const navigate = (hash: string): void => {
+    window.location.hash = hash;
+  };
 
   return (
     <div className="app-shell">
-      <TopBar summary={summary} warnings={warnings} serviceOk={serviceOk} />
-      <div className="app">
-        <aside className="sidebar">
-          <button className="primary new-project" onClick={() => select(null)}>
-            <Plus size={15} aria-hidden="true" />
-            新建项目
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-dot" />
+          AIVideo
+        </div>
+        <nav className="nav">
+          <button className={route.page === "home" ? "active" : ""} onClick={() => navigate("#/")}>
+            工作流
           </button>
-          {loadError && <div className="error-line">{loadError}</div>}
-          <ProjectList
-            items={projects}
-            selectedId={selectedId}
-            onSelect={select}
-            onDeleted={(id) => {
-              if (id === selectedId) {
-                handleDeleted();
-              } else {
-                refreshProjects();
-              }
-            }}
-          />
-          <button className="shortcuts-hint" onClick={() => setSheetOpen(true)} title="键盘快捷键速查">
-            <Keyboard size={13} aria-hidden="true" />
-            快捷键
-            <kbd>?</kbd>
+          <button className={route.page === "editor" ? "active" : ""} onClick={() => navigate(route.id ? `#/editor/${encodeURIComponent(route.id)}` : "#/")}>
+            画布
           </button>
-        </aside>
-        <main className="main">
-          {selectedId === null ? (
-            <CreateCard summary={summary} skills={skills} onCreated={handleCreated} />
-          ) : waitingList ? (
-            <section className="card">
-              <Skeleton height={20} width="30%" rounded="block" />
-              <div style={{ marginTop: 14 }}>
-                <Skeleton height={120} rounded="block" />
-              </div>
-            </section>
-          ) : selected && selected.kind !== "job" ? (
-            <LegacyProjectView item={selected} />
-          ) : (
-            <TaskView jobId={selectedId} onDeleted={handleDeleted} onChanged={refreshProjects} onBack={() => select(null)} />
-          )}
-        </main>
-      </div>
-      <ShortcutsSheet open={sheetOpen} onClose={() => setSheetOpen(false)} />
+          <button className={route.page === "runs" ? "active" : ""} onClick={() => navigate("#/runs")}>
+            运行记录
+          </button>
+          <button className={route.page === "plugins" ? "active" : ""} onClick={() => navigate("#/plugins")}>
+            插件
+          </button>
+          <button className={route.page === "settings" ? "active" : ""} onClick={() => navigate("#/settings")}>
+            设置
+          </button>
+        </nav>
+        <div className="topbar-spacer" />
+        <span className="health" title="服务健康状态">
+          <span className={`health-dot${health?.ok ? "" : " off"}`} />
+          {health ? `v${health.version} · ${health.nodes} 节点 · ${health.plugins} 插件` : "服务离线"}
+        </span>
+      </header>
+
+      {route.page === "home" && (
+        <HomePage
+          onOpen={(id) => navigate(id ? `#/editor/${encodeURIComponent(id)}` : "#/editor")}
+          onRun={(runId) => navigate(`#/runs/${encodeURIComponent(runId)}`)}
+          refreshKey={refreshKey}
+        />
+      )}
+      {route.page === "editor" && (
+        <EditorPage
+          workflowId={route.id}
+          nodes={nodes}
+          onSaved={bump}
+          onOpenRun={(runId) => navigate(`#/runs/${encodeURIComponent(runId)}`)}
+        />
+      )}
+      {route.page === "runs" && (
+        <RunsPage selectedRunId={route.id} onSelect={(id) => navigate(id ? `#/runs/${encodeURIComponent(id)}` : "#/runs")} nodes={nodes} />
+      )}
+      {route.page === "plugins" && <PluginsPage nodes={nodes} refreshKey={refreshKey} onChanged={bump} />}
+      {route.page === "settings" && <SettingsPage />}
     </div>
+  );
+}
+
+/**
+ * 功能：根导出：包上 ToastProvider。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+export default function App() {
+  return (
+    <ToastProvider>
+      <Shell />
+    </ToastProvider>
   );
 }

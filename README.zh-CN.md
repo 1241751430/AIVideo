@@ -1,296 +1,339 @@
-# AI Video Agent CLI
+# AIVideo — 节点图驱动的开源视频创作平台
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-本项目是一个本地 AI 自动制片工具。用户只需要提供主题、主要内容或参考图片，agent 就可以自动选择合适的内容 skill，生成文案、分镜、渲染素材，并在 `ffmpeg` 可用时导出最终视频。
+AIVideo 是一个本地优先的开源插件平台：把「文案 → 分镜 → 素材 → 配音 → 渲染 → 质检 → 交付」拆成一张**类型化节点图**，在画布上拖拽编排、在工作流 JSON 或代码 DSL 里固化、以插件方式接入任意 TS / Python 节点与模型。
+
+它不做「又一个固定四阶段流水线」。编排属于用户，能力属于插件，模型属于 Provider —— 内核只负责校验、调度、缓存与事件流。
+
+完整架构设计见 [`docs/aivideo-platform-design.md`](./docs/aivideo-platform-design.md)。
+
+---
 
 ## 30 秒上手
 
 ```bash
-# 1. 克隆项目后，推荐直接用 Docker 运行
-./aivideo create
+# 1. 克隆后启动工作台（有 Docker 用 Docker，没有则宿主直跑）
+./aivideo serve
+# 浏览器打开 http://127.0.0.1:8787
+
+# 2. 或者无头跑内置「一键出片」工作流（覆盖简报字段）
+./aivideo run workflows/one-click.json --input brief.theme=夏季防晒喷雾 --input brief.durationSeconds=20
 ```
 
-启动脚本会自动完成以下事情：
+首次运行，启动脚本会自动：
 
-- 首次运行：创建 `.env`、构建 Docker 镜像（如有 Docker）或执行 `pnpm install && pnpm build`
-- 首次 `create`/`generate`：自动执行 `init`，生成 `aivideo.config.yaml` 等配置文件
-- 首次引导只展示一次；后续运行会跳过上手提示，除非依赖或 Docker 文件需要重建
-- 进入交互模式，只需描述你想做的视频，回车即可
+- 缺失时从 `.env.example` 生成 `.env`（远程模型密钥也可以在「设置」页里填，写入 `data/secrets.env`，权限 0600）
+- 有 Docker 时按需构建镜像（`docker compose build`）；否则执行一次 `pnpm install && pnpm build`
+- 在 `./data` 下初始化 SQLite 库、内容寻址存储（CAS）、插件目录
 
-> 如果需要远程模型能力（OpenAI / 通义千问 / 豆包等），请先在 `.env` 中填入对应 API Key。系统会根据已填写的 API Key 自动选择配置档。
+远程模型按已配置的 API Key 自动选择 profile：填入 `ARK_API_KEY` 即走火山引擎（默认视频模型 `doubao-seedance-2-0-pro`，主模型 `doubao-seed-2-0-pro-260215`）；填 `OPENAI_API_KEY` / `DASHSCOPE_API_KEY` 则对应切换；都没有时使用本地规则文案 + 标题卡兜底，不会伪称「已生成」。
 
-非交互模式示例：
+「一键出片」会真的消耗远端额度（文案 / 图片 / 视频 / 语音）。建议先在「设置」页点一次「测试连通」，并把月度预算闸门填上（默认 0 表示不限）。只想看脚本与分镜、不花钱时，用内置的 `workflows/script-only.json`。
 
-```bash
-./aivideo generate --brief "主题：夏季防晒喷雾；主要内容：清爽不油腻；视频时长：30s"
-```
+---
 
 ## 环境要求
 
-**推荐：Docker + Docker Compose**（宿主机无需安装 Node.js / Python / ffmpeg）。`./aivideo` 启动脚本会优先使用 Docker；如果必须强制 Docker，可加 `AIVIDEO_MODE=docker`。
+**推荐：Docker + Docker Compose**（宿主机无需 Node / Python / ffmpeg）。`./aivideo` 默认优先 Docker，`AIVIDEO_MODE=docker|host` 可强制。
 
-备选宿主机直跑：Node.js 20.19+（推荐 22.12+）· pnpm 10+ · Python 3.10+ · ffmpeg/ffprobe
+宿主机直跑：**Node.js 22.13+**（服务端用 Node 内置 `node:sqlite`）· pnpm 10+ · Python 3.10+（Python 插件桥与 `workers/media/render.py`）· ffmpeg / ffprobe（渲染与媒体质检）
 
-> 前端工具链（Vite 8 / Vitest 4）要求 Node.js `^20.19.0` 或 `>=22.12.0`；低于 20.19 会在安装依赖或跑测试时直接报错。
+没有 ffmpeg 也能跑脚本、分镜、字幕节点；渲染节点会明确报 `ffmpeg is required but not found in PATH`，不会悄悄跳过。
 
-> 没有 `ffmpeg` 也能生成文案、分镜、字幕等中间产物，但无法导出最终视频。
-> 视频渲染命令会在开始前预检这些依赖；如果缺失，可以使用 Docker，或添加 `--dry-run` 仅生成文案和分镜。
+---
 
-<details>
-<summary>安装 ffmpeg（宿主机直跑时需要）</summary>
+## 架构
 
-**macOS**：`brew install ffmpeg`
+```
+apps/web (React 19 + Vite 8 + @xyflow/react)
+   │ REST + SSE
+apps/server (Hono)
+   ├── routes   /api/healthz /nodes /workflows /runs /artifacts /uploads /plugins /providers /settings /costs
+   ├── RunService  ──►  SQLite  data/db.sqlite（node:sqlite, WAL）
+   ├── CasStore    ──►  CAS     data/cas/<sha256 前两位>/<sha256>
+   └── @aivideo/plugin-host
+         ├─ TS 插件：进程内 ESM import
+         └─ Python 插件：常驻子进程 + NDJSON JSON-RPC over stdio
+@aivideo/graph         图内核：端口类型、校验、拓扑调度、内容寻址缓存、运行事件（零 I/O）
+@aivideo/node-sdk      节点 / 插件定义辅助、代码 DSL、单节点运行器
+@aivideo/plugins-core  16 个内置节点
+@aivideo/providers     模型适配器：text / image / video / speech / music / vision
+@aivideo/core          底层确定性函数：brief、skills、prompt、narration 拼接、render 清单…
+apps/cli               aivideo 命令行
+sdk/python/aivideo_nodes  Python 节点 SDK（纯标准库）
+plugins/examples/      TS + Python 各一个示例插件
+workflows/             内置工作流模板 JSON
+```
 
-**Ubuntu / Debian**：`sudo apt update && sudo apt install -y ffmpeg`
+运行目录 `data/`（已在 `.gitignore` 中）：
 
-**CentOS / Rocky**：从对应软件源安装，确保 `ffmpeg` 和 `ffprobe` 在 `PATH`。
+| 路径 | 作用 |
+|---|---|
+| `data/db.sqlite` | runs / node_executions / run_events / artifacts / cache / workflows / plugins / costs / settings |
+| `data/cas/` | 内容寻址产物（图片、视频、音频、JSON），按 sha256 去重 |
+| `data/plugins/` | 已安装插件（本地目录拷贝 + npm 包 `node_modules/` + `.venvs/`） |
+| `data/work/` | 每次运行的临时工作目录，启动/结束时清理 |
+| `data/uploads/` | 上传的参考图等原始文件 |
+| `data/secrets.env` | 设置页写入的密钥（0600） |
 
-验证：`ffmpeg -version && ffprobe -version`
-</details>
+---
 
-## 命令一览
+## 核心概念
+
+### 工作流 JSON（`schemaVersion: 1`）
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "builtin.one-click",
+  "name": "一键出片",
+  "nodes": [
+    { "id": "brief", "type": "core.input.brief", "values": { "theme": "夏季防晒喷雾", "durationSeconds": 30 }, "position": { "x": 0, "y": 0 } }
+  ],
+  "edges": [
+    { "id": "e1", "from": { "node": "brief", "port": "brief" }, "to": { "node": "script", "port": "brief" } }
+  ],
+  "groups": [{ "id": "g1", "title": "脚本", "nodeIds": ["brief", "script"] }]
+}
+```
+
+- `values` 是未连线输入端口的字面参数（对应 ComfyUI 的 widgets）；连线优先。
+- `position` / `groups` 只给编辑器用，执行器忽略。
+- 未知节点类型只是**校验诊断**，不会崩溃：编辑器显示为缺失插件占位。
+- 导出的 JSON 自包含（节点、连线、参数、布局），发给别人即可导入运行（对方需装齐所需插件）。
+
+### 端口类型
+
+- 基础：`text` `number` `boolean` `json` `any`
+- 媒体：`image` `video` `audio`（运行时是 CAS 引用 `ArtifactRef { id, sha256, mime, size, kind, meta }`）
+- 领域：`brief` `script` `storyboard` `shot` `shot[]` `captions` `manifest` `skill` `license` `deliverable`
+- 兼容规则：类型相等、`any` 通配、`T[]` 只接 `T[]`；`image`/`video`/`audio` 互不兼容。
+
+### 节点定义
+
+```ts
+interface NodeDefinition {
+  type: string;            // 命名空间.名称，如 core.script.generate
+  title: string;
+  category: string;        // 输入 / 脚本 / 素材 / 声音 / 后期 / 评审 / 交付 / 插件
+  version: string;         // 参与缓存键
+  inputs: Array<{ name: string; type: PortType; required?: boolean; default?: unknown; widget?: WidgetSpec }>;
+  outputs: Array<{ name: string; type: PortType }>;
+  flags?: { remote?: boolean; cache?: boolean; review?: boolean; isOutput?: boolean };
+}
+```
+
+- `remote`：会出网/花钱；执行前过预算闸门，执行后记成本账本。
+- `cache: false`：禁用缓存。
+- `isOutput`: 默认运行目标（「运行」不指定目标时自动取所有输出节点的祖先闭包）。
+
+### 校验与执行
+
+- 校验：必填未接、端口不存在/方向错/类型不兼容、环路、widget 约束（数字范围、select 选项、必填文本）。
+- 调度：依赖计数 + 就绪队列，图内并发默认 4（`AIVIDEO_GRAPH_CONCURRENCY`）；服务端同时跑的 run 默认 1 个（设置页可改）。
+- 缓存：`sha256( nodeType@version | stableStringify(values) | 输入指纹 | 远端 profile 环境指纹 )`。命中标 `cached`，不调用执行器、不花钱；改一个参数只重跑受影响的下游。
+- 事件：`run.started / node.started / node.progress / node.log / node.finished / node.failed / run.finished / run.failed / run.cancelled`，落库并可由 SSE（`Last-Event-ID` 重放）订阅。
+
+---
+
+## 内置节点
+
+| 节点 | 输入 → 输出 | 说明 |
+|---|---|---|
+| `core.input.brief` | 参数 → `brief` | 快捷出片表单的来源 |
+| `core.skill.select` | `brief` → `skill` | 复用既有技能选择 |
+| `core.script.generate` | `brief, skill` → `script` | 远端文本模型；失败回退本地规则并注明 |
+| `core.storyboard.build` | `brief, script, skill` → `storyboard` | 分镜规则 + 角色外观拼接 |
+| `core.image.generate` | `storyboard, 参考图?` → `image[]` | 逐镜生图（支持参考图） |
+| `core.video.generate` | `storyboard, image[]?` → `video[]` | 逐镜生视频：原生音频 `audio: native`、参考图角色、首尾帧 |
+| `core.audio.tts` | `storyboard, script` → `audio`（shotId 映射） | 逐镜、逐角色音色合成；多段台词拼接 |
+| `core.timeline.align` | `storyboard, audio` → `storyboard` | 按 TTS **实测时长**回填镜头时长，修掉旧版旁白被截断 |
+| `core.captions.build` | `storyboard` → `captions` | 按对齐后时长生成 SRT |
+| `core.bgm.pick` | `bgmStyle, 时长` → `audio?` | 从 `assets/bgm-library/` 按风格挑曲；没有就不配乐 |
+| `core.render.video` | `storyboard, 媒体, 音频, captions, 清单` → `video` | 调 `workers/media/render.py`（ffmpeg） |
+| `core.media.qc` | `video` → `qc` + 透传 `video` | ffmpeg 黑屏 / 静音 / 时长检测，只告警不抛错 |
+| `core.judge.vlm` | `image[] / video` → `scores` | 视觉模型看片打分；无 vision provider 时明示跳过 |
+| `core.moderation.check` | `text` → `moderation` | 词表审核 |
+| `core.deliver.package` | `script, storyboard, video, qc` → `deliverable` | 汇总 provenance、AIGC 标识、script.md、来源表 |
+| `core.output.video` | `video` → `video` | 输出节点（`isOutput`），界面在此预览/下载 |
+
+内置模板：`workflows/one-click.json`（16 节点、38 连线、4 个分组）与 `workflows/script-only.json`（5 节点，不生成画面也不渲染，零远端成本）。
+
+---
+
+## 代码 DSL
+
+```ts
+import { workflow } from "@aivideo/node-sdk/dsl";
+
+export default workflow("字幕速成", (w) => {
+  const brief = w.add("core.input.brief", { theme: "咖啡新品", durationSeconds: 15 });
+  const skill = w.add("core.skill.select", {}, { brief: brief.out("brief") });
+  const script = w.add("core.script.generate", {}, { brief: brief.out("brief"), skill: skill.out("skill") });
+  const board = w.add("core.storyboard.build", {}, { brief: brief.out("brief"), script: script.out("script") });
+  const captions = w.add("core.captions.build", {}, { board: board.out("storyboard") });
+  return { captions: captions.out("captions") };
+}, "user.captions-quick");
+```
+
+`wf.toJSON()` 与工作流 JSON 严格 1:1。编译：
+
+```bash
+./aivideo workflow build my-workflow.ts -o my-workflow.json
+./aivideo validate my-workflow.json
+```
+
+---
+
+## 插件
+
+一个插件 = 目录或 npm 包，根下有 `aivideo.plugin.json`：
+
+```json
+{
+  "id": "example.echo-py",
+  "name": "示例 Python 节点",
+  "version": "1.0.0",
+  "engines": { "aivideo": ">=0.2.0" },
+  "ts": "src/index.js",
+  "python": { "module": "aivideo_plugin_echo", "requirements": "requirements.txt" }
+}
+```
+
+```bash
+./aivideo plugin list
+./aivideo plugin install ./plugins/examples/echo-ts     # 本地目录：拷贝到 data/plugins/
+./aivideo plugin install ./plugins/examples/echo-py
+./aivideo plugin install some-npm-plugin                # npm 包：npm --ignore-scripts --prefix data/plugins
+./aivideo plugin remove example.echo-ts
+./aivideo node list                                     # 内置 + 插件节点；插件节点标 [插件] 分类
+```
+
+也可以在「插件」页填写来源安装、启停（落库 `settings.disabledPlugins`）、重载、卸载。Python 插件桥是常驻子进程，改动后点「重载」即可热更新，不用重启服务。
+
+**TS 插件**（`plugins/examples/echo-ts`）：
+
+```js
+export const nodes = [{
+  definition: {
+    type: "example.echo_ts", title: "示例·文本回显", category: "示例", version: "1.0.0",
+    inputs: [{ name: "text", type: "text", required: true }],
+    outputs: [{ name: "out", type: "text" }, { name: "length", type: "number" }]
+  },
+  async execute({ inputs }) { return { out: `=> ${inputs.text}`, length: String(inputs.text ?? "").length }; }
+}];
+export default { nodes };
+```
+
+使用 `@aivideo/node-sdk` 的 `defineNode` / `definePlugin` 可获得类型提示；`runNode(node, { values })` 用于离线单节点调试。
+
+**Python 插件**（`plugins/examples/echo-py`，纯标准库）：
+
+```python
+from aivideo_nodes import node, ok
+
+@node(
+    "example.python_echo", title="示例·文本反转", category="示例",
+    inputs={"text": {"type": "text", "required": True}},
+    outputs={"reversed": {"type": "text"}, "length": {"type": "number"}},
+)
+def reverse_text(inputs, values, context):
+    context.progress(0.5)
+    context.log("python echo 节点执行")
+    text = str(inputs.get("text", ""))
+    return ok(reversed=text[::-1], length=len(text))
+```
+
+桥协议（NDJSON over stdio，`PROTOCOL_VERSION = 1`）：宿主 → 插件 `initialize / execute / cancel / shutdown`；插件 → 宿主 `progress / log / result / error`。媒体走文件交换：输入 `ArtifactRef` 物化到工作目录，Python 输出 `{path, mime}` 由宿主吸回 CAS；结构化值走 JSON 内联。带 `requirements.txt` 的插件安装时建独立 venv `data/plugins/.venvs/<pluginId>/`。
+
+> **信任边界**：装插件即执行第三方代码（与 ComfyUI custom_nodes 相同），不做沙箱隔离；只装你信任的来源。
+
+---
+
+## 命令行
 
 | 命令 | 说明 |
-|------|------|
-| `./aivideo create` | 交互式快速创建视频（推荐） |
-| `./aivideo serve` | 启动镜头墙工作台网页版（http://127.0.0.1:8787） |
-| `./aivideo generate --brief "..."` | 非交互一行生成 |
-| `./aivideo generate --brief-file ./brief.txt` | 从文件读取 brief |
-| `./aivideo skills list` | 查看内置 skills |
-| `./aivideo providers test [--live]` | 校验 provider 配置 |
-| `./aivideo render --project <id\|path>` | 重新渲染已有项目 |
-| `./aivideo cleanup --keep-days 7` | 清理过期项目 |
-| `./aivideo init` | 手动初始化配置（通常自动完成） |
+|---|---|
+| `./aivideo serve [--port 8787]` | 启动平台工作台（浏览器 + REST API + SSE） |
+| `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--timeout 秒]` | 无头执行并等待完成；`--input` 支持 `brief.theme=...`、`brief.durationSeconds=20`、`flag=true` |
+| `./aivideo validate <workflow.json>` | 校验类型 / 端口 / 环路 / 参数约束 |
+| `./aivideo node list [--q 关键字]` | 列出全部节点（`$remote` 标付费，`⇤OUT` 标输出节点） |
+| `./aivideo plugin list\|install <源>\|remove <id>` | 插件管理 |
+| `./aivideo workflow list\|import <json>\|build <dsl.ts> [-o out.json]` | 工作流管理 |
+| `./aivideo providers test [--profile p] [--live]` | 校验 provider 配置；`--live` 真实调用一次 |
+| `./aivideo costs` | 成本账本：累计美元与按 provider 分组 |
+| `./aivideo init` | 缺失时写入 `aivideo.config.yaml` / `.env.example` |
+| `./aivideo help` | 全部子命令与示例 |
 
-`create` 为终端 TUI 界面（@clack）：方向键选择、Enter 确认、Ctrl+C 取消；首个问题直接留空即进入高级逐项配置；文本步骤中可输入 `/back` 返回上一步、`/cancel` 取消向导。提交前会显示配置确认页（列出生效的模型及本地/远端属性）。在终端中直接运行不带输入的 `generate` 时，会弹出已有项目的续跑选择器。
+`./aivideo` 启动脚本等同 CLI 的薄封装：自动建 `.env`、按需构建、按 `AIVIDEO_MODE` 选 Docker 或宿主。
 
-## 镜头墙工作台（网页版）
+---
 
-```bash
-./aivideo serve          # 浏览器打开 http://127.0.0.1:8787
-```
+## 工作台（网页版）
 
-与 CLI 共用同一条流水线的本机优先、无需登录的暗色网页工作台：
+`./aivideo serve` 后打开 `http://127.0.0.1:8787`，无登录（见「边界」）：
 
-- **创建（bento 布局）** — brief 输入框 + 结构化键实时识别 chips、内置模板卡横滑画廊，执行模式（全自动 / 分步确认）与产物模式（成片 / 仅脚本）；可选视频比例 / 语言 / 平台；**参考图拖拽上传**（png / jpg / webp，最多 20 张、单张 ≤10 MB——逐张分片上传，单请求体积不随张数增长；前若干镜头会直接以参考图作为画面素材）
-- **流水线导航** — ①脚本 → ②素材 → ③旁白 → ④渲染，四节点 stepper + 派生进度条 + SSE 实时日志；分步确认模式在每个检查点暂停（脚本评审 / 镜头墙审阅 / 旁白试听 / 成片验收）
-- **镜头墙** — 缩略图优先的镜头卡（时长/景别/转场/素材来源角标）、逐镜画面/视频预览与旁白试听、就地编辑抽屉（标题/旁白/画面词/字幕/时长）、单镜「重生成素材 / 重配音」、**拖把手排序**（同步重写分镜/manifest/字幕/脚本并标记成片过期）与**一键批量重试**全部失败镜头
-- **交付** — 影院式在线播放（HTTP Range）、下载、**打开文件夹**（按平台拉起 Finder/资源管理器/xdg-open）
-- **工作台手感** — 侧栏搜索 + 状态筛选（相对时间、运行呼吸点）、日志工具条（关键字过滤 / 跟底开关 / 一键复制 / 展开）、镜头灯箱、玻璃 toast 与确认弹窗、hash 深链（`#/job/<id>` 刷新可恢复）、服务健康灯 + provider 能力徽章、旧项目与损坏目录只读视图
-- **断点续跑** — 服务重启自动重新排队中断任务，磁盘产物即唯一真相源；重做与重试只跑目标阶段（或显式指定的区间），到终点即收尾，不顺手重跑后续阶段
+- **工作流库**：内置模板卡片 + 用户工作流；新建、导入、删除、一键运行；选「一键出片」等含 `core.input.brief` 的模板会弹出快捷出片表单。
+- **画布编辑器**（hash 路由 `#/editor/<id>`）：`@xyflow/react` 节点画布，左侧节点面板（分类 + 搜索）、自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）、右侧检查器（参数、说明、输出值/预览）。支持校验、保存、另存（内置模板不可覆盖，保存自动另存副本）、导入/导出 JSON、运行到选中节点、取消、重试失败节点；底部运行面板实时显示节点状态、进度与日志（SSE + 断线补拉）。
+- **运行记录**（`#/runs/<id>`）：左侧历史、右侧逐节点时间线（缓存命中 / 成本 / 错误 / 产物灯箱和下载 / 实时日志）。
+- **插件**（`#/plugins`）：安装、启停、重载、卸载；列出每个插件提供的节点。
+- **设置**（`#/settings`）：当前 profile 各能力对应的 provider、密钥填写（写入 `data/secrets.env`）、连接测试、run 并发、月度预算闸门、成本汇总。
+- 顶栏健康灯轮询 `/api/healthz`。
 
-### 键盘快捷键
+---
 
-| 按键 | 作用 |
-|------|------|
-| `N` | 新建项目（跳转创建页） |
-| `/` | 聚焦侧栏搜索框 |
-| `?` | 打开快捷键速查表 |
-| `Esc` | 关闭最上层浮层（灯箱 / 速查表 / 确认弹窗） |
-| `⌘`/`Ctrl` + `Enter` | 提交创建表单 |
-| `←` / `→` | 灯箱内上一个 / 下一个镜头 |
+## Provider 与配置
 
-说明：
+`aivideo.config.yaml` 定义 `providers` 与 `profiles`，每个 capability（`text / image / video / speech / music / vision`）在一个 profile 里指向一个 provider；`defaults.profile` 指定默认档，缺省时按可用 API Key 自动推断。
 
-- 服务默认仅监听 `127.0.0.1` 且**无任何鉴权**，定位本机/自用，请勿直接暴露公网；可用 `AIVIDEO_SERVER_HOST` / `AIVIDEO_SERVER_PORT` 覆盖。
-- 过期项目自动清理**默认关闭**。设置 `AIVIDEO_RETENTION_DAYS=<天数>` 后，最后写入时间超过该天数的项目目录会被删除；排队中、执行中、停在检查点等人工的任务永不删除。服务启动时扫一次，之后每 6 小时扫一次。`./aivideo cleanup --keep-days <天数>` 可手动做同样的事。
-- Docker 运行（`docker compose up server`，镜像 `aivideo-agent:local`）时 `AIVIDEO_CONTAINER=1`，「打开文件夹」自动降级：界面展示宿主挂载路径（`./project/<id>`）供手动打开。
-- 未安装 `ffmpeg` 时，脚本/分镜/旁白等产物照常可用，仅渲染阶段报明确错误（可用「仅脚本」模式或改用 Docker）。
-- 开发模式热更新：`pnpm dev:server`（API）+ `pnpm dev:web`（Vite 界面 :5173，自动代理 `/api`）。
+- 出厂内置：`local-rule-text`、`local-say`（macOS `say`）、`noop-image`、`noop-video`、`local-library-music`（读 `assets/bgm-library/`，没有就明说不配乐）；远端 OpenAI 兼容（OpenAI、DashScope、火山引擎）文本/图像/视觉，火山引擎 Seedance 视频与 Ark TTS。
+- `vision` 能力供 `core.judge.vlm` 使用；新增 `openai-vision`、`volcengine-vision`。
+- 视频请求支持 `audio: "native"`（Seedance 2.0 原生音画）、参考图角色（`reference_image`，最多 9 张）、显式首尾帧。
+- Provider 返回 `usage` 与可选 `pricing`，成本账本据此计价；`remote` 节点执行前过预算闸门（`settings.budgetUsd`，按月累计，`<=0` 不限）。
 
-### API 简表
+环境变量见 [`.env.example`](./.env.example)：`OPENAI_API_KEY / OPENAI_MODEL / OPENAI_IMAGE_MODEL / OPENAI_VISION_MODEL`、`DASHSCOPE_*`、`ARK_API_KEY / ARK_MODEL / ARK_IMAGE_MODEL / ARK_VIDEO_MODEL / ARK_VISION_MODEL`、`ARK_TTS_APP_ID / ARK_TTS_ACCESS_KEY / ARK_TTS_VOICE`。
 
-| 接口 | 用途 |
-|------|------|
-| `POST /api/projects` | 创建任务（`briefText`、`uploadId`（参考图分片上传会话，见下三行）、`mode`、`generationMode`、`skill`、`durationSeconds`、`aspectRatio`、`language`、`platform`、`providerProfile`） |
-| `POST /api/uploads` | 新建参考图上传会话，返回 `uploadId` / `maxImages`（20）/ `maxBytes`（10 MB） |
-| `PUT /api/uploads/:uploadId/:index` | 上传第 `index` 张参考图（0 起、须连续），请求体就是图片二进制，单请求 ≤10 MB |
-| `GET` / `DELETE /api/uploads/:uploadId` | 查看已收图片 / 放弃会话（会话 24 小时无动静自动清理） |
-| `GET /api/projects` / `GET /api/projects/:id` | 任务与旧项目目录列表 / 详情 |
-| `DELETE /api/projects/:id` / `POST /api/projects/:id/cancel` | 删除 / 取消 |
-| `GET /api/projects/:id/events` | SSE 事件流（状态+日志，支持 `Last-Event-ID` 重放） |
-| `POST /api/projects/:id/review` | 检查点决策：`approve` / `cancel` / `redo-stage` |
-| `PUT /api/projects/:id/artifacts/script` · `PUT /api/projects/:id/shots/:shotId` | 就地编辑（自动执行失效矩阵） |
-| `PUT /api/projects/:id/shots/order` | 镜头拖拽排序（`shotIds` 全量重排，同步分镜/manifest/字幕/脚本并标记成片过期） |
-| `POST /api/projects/:id/shots/:shotId/retry` | 单镜重试（`target: asset` 或 `audio`） |
-| `POST /api/projects/:id/shots/retry-batch` | 批量重试（显式 `shotIds`，缺省=所有无产物镜头，只重排一次素材阶段、到该阶段即收尾） |
-| `POST /api/projects/:id/rerender` | 重新排队渲染 |
-| `GET /api/projects/:id/file?path=` · `GET /api/projects/:id/video` · `GET /api/projects/:id/input-image?index=` | 沙箱化工件预览 / Range 流式播放 / 参考图预览 |
-| `POST /api/projects/:id/open-folder` | 拉起宿主文件管理器打开项目目录 |
-| `GET /api/healthz` · `GET /api/skills` · `GET /api/summary` | 存活检查 · 模板卡 · 生效 provider 与默认配置 |
+BGM 素材库：把曲目放进 `assets/bgm-library/`（目录与说明在仓库里，音频本身不在）。
 
-静态资源带缓存头：入口 `index.html` 为 `no-cache`，`assets/` 下哈希产物为 `immutable`——界面改版后不会出现旧壳引用已删资源的白屏。
+---
 
-## 自然语言输入
+## 质量 / 合规 / 成本
 
-`--brief` 和 `create` 均支持结构化 brief（中英文 key 通用）：
+- `core.media.qc`：ffmpeg `blackdetect` / `silencedetect` + 时长，输出结构化 `qc` 诊断（只告警）。
+- `core.judge.vlm`：抽帧 + 视觉模型打分，无 vision provider 时在日志中明示跳过，不静默通过。
+- `core.moderation.check`：文本审核。
+- `core.deliver.package`：强制来源声明，生成 `deliverable.json`（AIGC 标识、来源表、`script.md`）。
+- 审计链：`runs → node_executions → artifacts(provenance) → costs`。
 
-```
-主题：夏季防晒喷雾；主要内容：清爽不油腻；视频比例：9:16；视频时长：30s
-```
+---
 
-也可以直接用自然语言描述，如："做一个 30 秒的夏季防晒产品视频"。图片通过 `--images` 传入、在 `create` 交互中按提示上传，或直接拖进网页工作台的创建页。
+## API 摘要
 
-## 部署
+`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`、`GET|PUT|DELETE /api/workflows/:id`、`POST /api/workflows/validate|import`、`GET /api/workflows/:id/export` · `GET|POST /api/runs`、`GET /api/runs/:id`、`GET /api/runs/:id/events`（SSE）、`POST /api/runs/:id/cancel|retry`、`DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]`（Range 流）、`POST /api/uploads` · `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/:id/reload|toggle`、`DELETE /api/plugins/:id` · `GET /api/providers`、`POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
 
-<details>
-<summary>方式一：Docker 部署（推荐）</summary>
+---
 
-推荐本地开发和普通使用都走 Docker。宿主机只需要安装 Docker Desktop，Node.js / Python / ffmpeg 都由镜像提供。
+## 开发
 
 ```bash
-# 首次运行：自动创建 .env、构建镜像、进入交互创建
-./aivideo create
+pnpm install
+pnpm build                          # 逐包 tsc + vite build
+
+pnpm --filter @aivideo/server dev   # tsx 直跑服务端（前端用下面的 dev）
+pnpm --filter @aivideo/web dev      # Vite 开发服（/api 代理到 8787）
+# 或分别：node apps/cli/dist/index.js …；node apps/server/dist/index.js
 ```
 
-如需远程模型，先编辑 `.env`：
+包依赖关系（自底向上）：`shared → core → {graph, providers} → {node-sdk, plugins-core} → plugin-host → server → cli`；`web` 只依赖 API。
 
-```env
-# 火山引擎 Ark 示例
-ARK_API_KEY=你的Key
-ARK_MODEL=doubao-seed-2-0-pro-260215
-ARK_IMAGE_MODEL=doubao-seedream-4-0-250828
-ARK_VIDEO_MODEL=doubao-seedance-1-0-pro-250528
-```
+---
 
-> 配置了图片模型（如上面的 Ark Seedream）后，视频模式会为每个分镜生成真实场景图片，而不再退化为标题卡片。
-> 再配置视频模型（如上面的 Ark Seedance）后，视频模式会为每个分镜生成真实动态视频片段，而不再是静态场景图。
+## 边界与不做的
 
-常用 Docker 运行方式：
+- **无鉴权、单用户**：服务默认只监听 `127.0.0.1`；本阶段不做登录/多租户（接口保留 `workspace_id` 恒为 `local`）。不要直接暴露到公网。
+- **不做插件沙箱**：TS 插件进程内运行，Python 插件以当前用户身份起子进程。
+- **本阶段不写测试用例**（按项目决策，后续按波次补）。
+- 多机分布式调度、云端托管不在范围内。
 
-```bash
-# 交互式创建视频
-./aivideo create
-
-# 非交互生成视频
-./aivideo generate --brief "主题：夏季防晒喷雾；视频时长：30s"
-
-# 测试已填写的模型配置
-./aivideo providers test --live
-
-# 强制使用 Docker，即使本机也装了 Node.js
-AIVIDEO_MODE=docker ./aivideo create
-```
-
-也可以直接使用 Docker Compose：
-
-```bash
-docker compose build
-docker compose run --rm aivideo create
-docker compose run --rm aivideo generate --brief "主题：夏季防晒喷雾；视频时长：30s"
-```
-
-`./aivideo` 脚本会自动 `docker compose build`（首次或 Docker 文件变更时）。首次成功配置后，后续命令会直接执行。
-
-- 容器内已包含 ffmpeg / Node.js / Python
-- `project/` 通过挂载卷保留在宿主机
-- `.env` 会通过 Docker Compose 注入环境变量；`aivideo.config.yaml` 会打入镜像，文件变更后 `./aivideo` 会自动重建镜像
-- 最终视频输出在 `project/<项目ID>/output/final.mp4`
-
-</details>
-
-<details>
-<summary>方式二：宿主机直跑</summary>
-
-确保已安装 Node.js 20.19+（推荐 22.12+）、pnpm、Python 3、ffmpeg，然后：
-
-```bash
-./aivideo create
-```
-
-脚本会自动 `pnpm install && pnpm build`（首次时），也会自动 `init`。
-
-也可手动操作：
-
-```bash
-pnpm install && pnpm build
-pnpm cli create
-```
-
-</details>
-
-<details>
-<summary>方式三：单机 Linux 服务器</summary>
-
-建议配置：4 vCPU / 8 GB RAM / SSD / 稳定外网。
-
-```bash
-# 克隆仓库，编辑 .env
-./aivideo providers test --live
-./aivideo generate --brief "主题：AI 办公助手；视频时长：30s"
-```
-
-可配合 cron / CI 调度。
-
-</details>
-
-<details>
-<summary>高级选项</summary>
-
-- `--no-persist-artifacts`：生成后删除 brief.json / script.md / storyboard.json
-- `--cleanup-after-render`：视频导出后删除音频、字幕、临时渲染文件
-- `--dry-run`：仅生成文案和分镜，不执行视频渲染
-- `--gpu`：启用 GPU 加速视频编码（自动检测硬件编码器）
-- `--provider-profile <name>`：指定 provider 配置档；多个 API Key 同时填写时，可用它强制选择 `default|openai|china|volcengine`
-- `.env` 中的 `OPENAI_MODEL` / `DASHSCOPE_MODEL` / `ARK_MODEL` 可切换对应文案模型，例如 `ARK_MODEL=doubao-seed-2-0-pro-260215`
-- `.env` 中的 `OPENAI_IMAGE_MODEL` / `DASHSCOPE_IMAGE_MODEL` / `ARK_IMAGE_MODEL` 可切换对应图片模型，例如 `ARK_IMAGE_MODEL=doubao-seedream-4-0-250828`——当前配置档带有真实图片模型时，视频模式会为每个分镜生成场景图片，而不再使用标题卡片
-- `.env` 中的 `ARK_VIDEO_MODEL` 可切换 Ark Seedance 视频模型，例如 `ARK_VIDEO_MODEL=doubao-seedance-1-0-pro-250528`——当前配置档带有真实视频模型时，视频模式会为每个分镜生成动态视频片段，而不再是静态场景图
-- 环境变量 `AIVIDEO_MODE=docker|host` 可强制指定 `./aivideo` 脚本的运行模式
-
-</details>
-
-## GPU 加速
-
-渲染管线支持通过 ffmpeg 硬件编码器进行 GPU 加速视频编码。启用后，系统会自动检测当前平台可用的最佳编码器：
-
-| 平台 | 编码器 | 要求 |
-|------|--------|------|
-| macOS | `h264_videotoolbox` | Apple Silicon 或支持 VideoToolbox 的 Intel Mac |
-| Linux (NVIDIA) | `h264_nvenc` | NVIDIA GPU + CUDA 驱动 |
-| Linux (Intel/AMD) | `h264_vaapi` | 支持 VA-API 的 GPU + 驱动 |
-| Windows | `h264_nvenc` / `h264_amf` | NVIDIA 或 AMD GPU + 驱动 |
-
-**按命令启用 GPU：**
-
-```bash
-./aivideo generate --brief "主题：夏季防晒喷雾" --gpu
-./aivideo render --project <id> --gpu
-```
-
-**在配置中默认启用 GPU**（`aivideo.config.yaml`）：
-
-```yaml
-defaults:
-  gpu: true
-```
-
-> 如果启用了 `--gpu` 但未检测到硬件编码器，系统会自动回退到 `libx264`（CPU 编码）并打印警告。
-
-## 渲染可靠性
-
-渲染器会在执行 ffmpeg 前校验渲染 manifest，并在导出后通过 `ffprobe` 检查最终视频。
-在可降级的非关键失败场景中，系统会尽量继续导出可用视频：
-
-- 硬件编码失败时回退到 `libx264`
-- 参考图片会在 clip 渲染前转为临时安全 PNG
-- 旁白音频不可读时自动替换为静音
-- 图片或音频素材不可用时回退为静音标题卡片
-- concat 直拷贝失败时自动改为重编码拼接
-- 字幕烧录失败时保留无烧录字幕的视频
-- BGM 混音失败时保留无 BGM 视频
-- 最终产物会检查视频流、时长和预期分辨率
-
-## 安全说明
-
-- API Key 仅从 `.env` 读取，不要提交到版本库
-- 远程 provider `baseURL` 默认限制为受信任域名；自定义网关需在 `aivideo.config.yaml` 中显式设置 `allowCustomBaseURL: true`
-- 输入图片限 png / jpg / jpeg / webp，单张不超过 10 MB
-- 任务时长和图片数量有默认上限
-
-## 运行边界
-
-- 当前版本优先适配短视频和图文拼装
-- 长视频按 `脚本 → 分镜 → 分段素材 → 本地拼接` 流程完成
-- 未配置远程模型时仍可生成文案、分镜、字幕和渲染结构
-- 不包含自动发布到抖音、视频号、B 站等平台的能力
+旧版四阶段流水线（`project/` 目录、`apps/cli` 的 `create/generate/render`、旧 `apps/server/jobs/*` 与镜头墙）已在本分支重写移除；旧 `project/` 下的样例产物不再由服务端读取，可自行清理。

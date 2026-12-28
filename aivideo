@@ -2,11 +2,13 @@
 # @file aivideo
 # @author zhangbaohong
 # @date 2026-09-17
-# @description 启动脚本：解析 AIVIDEO_MODE，自动准备 .env/构建，分发 docker/host/local 模式执行 CLI；`serve` 子命令常驻启动镜头墙工作台服务
+# @description 启动脚本：解析 AIVIDEO_MODE，自动准备 .env/构建，分发 docker/host/local 模式执行节点图平台 CLI（serve/run/validate/node/plugin/workflow/providers/costs/init）
 # @see https://github.com/1241751430/AIVideo.git
-# AI Video Agent launcher.
+# AIVideo platform launcher.
 # Usage: ./aivideo <command> [args...]
-#        ./aivideo serve    — 常驻启动镜头墙工作台（浏览器访问 http://127.0.0.1:8787）
+#        ./aivideo serve [--port 8787] — 常驻启动平台工作台（浏览器访问 http://127.0.0.1:8787）
+#        ./aivideo run workflows/one-click.json --input brief.theme=夏季防晒
+#        ./aivideo help                — 查看全部子命令
 #
 # Behavior:
 #   - Prefer Docker Compose when Docker is available (first run auto-builds the image).
@@ -50,7 +52,7 @@ mark_first_run_complete() {
 ensure_env_file() {
   if [ ! -f ".env" ] && [ -f ".env.example" ]; then
     cp .env.example .env
-    echo "[aivideo] Created .env from .env.example. Add API keys there if you need remote models." >&2
+    echo "[aivideo] Created .env from .env.example. Add API keys there if you need remote models (or fill them in the Settings page)." >&2
   fi
 }
 
@@ -78,14 +80,27 @@ ensure_docker_image() {
   fi
 }
 
+# 功能：确认宿主 Node 版本满足平台内核要求（node:sqlite 需要 22.13+）
+# @author zhangbaohong @date 2026-12-28 @see https://github.com/1241751430/AIVideo.git
+require_node_version() {
+  if ! have_cmd node; then
+    echo "[aivideo] Node.js 22.13+ is required but was not found." >&2
+    exit 1
+  fi
+  local ok
+  ok="$(node -e 'const [a,b]=process.versions.node.split(".").map(Number); console.log(a>22||(a===22&&b>=13)?"1":"0")')"
+  if [ "$ok" != "1" ]; then
+    echo "[aivideo] Node.js 22.13+ is required (node:sqlite); found $(node -v)." >&2
+    echo "[aivideo] Use Docker (./aivideo serve) or upgrade Node." >&2
+    exit 1
+  fi
+}
+
 # 功能：校验宿主 Node/pnpm，并在指定入口产物缺失时执行一次 install + build（host 模式公共前置）
 # @author zhangbaohong @date 2026-09-17 @see https://github.com/1241751430/AIVideo.git
 require_host_runtime() {
   local entry="$1"
-  if ! have_cmd node; then
-    echo "[aivideo] Node.js 20+ is required but was not found." >&2
-    exit 1
-  fi
+  require_node_version
   if [ ! -f "$entry" ]; then
     if ! have_cmd pnpm; then
       echo "[aivideo] pnpm is required to build the project. Install pnpm 10+ first." >&2
@@ -116,30 +131,55 @@ run_host() {
   exec node apps/cli/dist/index.js "$@"
 }
 
-# 功能：docker 模式常驻启动工作台服务（compose up server，仅映射宿主 127.0.0.1:8787）
+# 功能：docker 模式常驻启动平台服务（compose up server，仅映射宿主 127.0.0.1:8787）
 # @author zhangbaohong @date 2026-09-17 @see https://github.com/1241751430/AIVideo.git
 serve_docker() {
   print_first_run_notice "Docker serve"
   ensure_docker_image
   mark_first_run_complete
-  echo "[aivideo] Shot-wall workbench: http://127.0.0.1:8787 (container: open-folder degrades to host path hint)" >&2
+  echo "[aivideo] AIVideo platform workbench: http://127.0.0.1:8787 (data mounted from ./data)" >&2
   exec docker compose up server
 }
 
-# 功能：host 模式常驻启动工作台服务（直接 node apps/server/dist/index.js）
+# 功能：host 模式常驻启动平台服务（直接 node apps/server/dist/index.js；前端未构建时先补一次 build）
 # @author zhangbaohong @date 2026-09-17 @see https://github.com/1241751430/AIVideo.git
 serve_host() {
+  local port="${AIVIDEO_SERVER_PORT:-8787}"
   mkdir -p "$STATE_DIR"
   print_first_run_notice "host serve"
   require_host_runtime "apps/server/dist/index.js"
+  if [ ! -f "apps/web/dist/index.html" ]; then
+    if ! have_cmd pnpm; then
+      echo "[aivideo] pnpm is required to build the web workbench. Install pnpm 10+ first." >&2
+      exit 1
+    fi
+    echo "[aivideo] Building web workbench (apps/web/dist missing)..." >&2
+    pnpm build
+  fi
   mark_first_run_complete
-  echo "[aivideo] Shot-wall workbench: http://127.0.0.1:8787" >&2
+  local host="${AIVIDEO_SERVER_HOST:-127.0.0.1}"
+  [ "$host" = "0.0.0.0" ] && host="127.0.0.1"
+  echo "[aivideo] AIVideo platform workbench: http://${host}:${port} (data in ./data)" >&2
   exec node apps/server/dist/index.js
 }
 
 # 功能：按 AIVIDEO_MODE 分发 serve 子命令（auto 模式 docker 优先，与 CLI 行为一致）
 # @author zhangbaohong @date 2026-09-17 @see https://github.com/1241751430/AIVideo.git
 run_serve() {
+  # 支持 ./aivideo serve --port 9000（docker 模式经 compose 固定 8787，端口改动请改 compose 或走 host 模式）
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port)
+        if [ -n "${2:-}" ]; then export AIVIDEO_SERVER_PORT="$2"; shift 2; else shift; fi
+        ;;
+      --port=*)
+        export AIVIDEO_SERVER_PORT="${1#--port=}"; shift
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
   MODE="${AIVIDEO_MODE:-auto}"
   case "$MODE" in
     docker) serve_docker ;;
@@ -154,11 +194,38 @@ run_serve() {
   esac
 }
 
+# 功能：无参数或 help 时直接打印平台子命令帮助（不触发构建）
+# @author zhangbaohong @date 2026-12-28 @see https://github.com/1241751430/AIVideo.git
+print_launcher_help() {
+  cat <<'HELP'
+AIVideo 节点图平台启动脚本
+
+  ./aivideo serve [--port 8787]     启动平台工作台（浏览器打开 http://127.0.0.1:8787）
+  ./aivideo run <workflow|id>       无头跑一个工作流（--input 节点.字段=值 可覆盖参数）
+  ./aivideo validate <workflow>     校验工作流（类型/端口/环路）
+  ./aivideo node list               列出内置 + 插件节点
+  ./aivideo plugin list|install|remove   插件管理
+  ./aivideo workflow list|import|build   工作流管理（build 编译 TS 代码 DSL）
+  ./aivideo providers test [--live] 校验模型提供者
+  ./aivideo costs                   成本账本汇总
+  ./aivideo init                    写入 .env.example / aivideo.config.yaml
+  ./aivideo help                    本帮助
+
+运行时数据（SQLite、CAS 产物、已安装插件）全部在 ./data；配置在 aivideo.config.yaml 与 .env。
+环境变量 AIVIDEO_MODE=auto|docker|host 可强制运行方式（默认 auto：有 Docker 用 Docker）。
+HELP
+}
+
 ensure_env_file
 
 if [ "${1:-}" = "serve" ]; then
   shift
   run_serve "$@"
+fi
+
+if [ $# -eq 0 ] || [ "${1:-}" = "help" ] || [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+  print_launcher_help
+  exit 0
 fi
 
 MODE="${AIVIDEO_MODE:-auto}"

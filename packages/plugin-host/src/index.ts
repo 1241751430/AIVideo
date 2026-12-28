@@ -221,7 +221,20 @@ export class PluginHost {
     for (const node of found.nodes) {
       this.executors.delete(node.type);
     }
+    this.disabled.delete(pluginId);
     return true;
+  }
+
+  /**
+   * 功能：更新某插件的启用/禁用标记（toggle 后立即生效，reload 时据此决定是否加载）。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  setDisabled(pluginId: string, disabled: boolean): void {
+    if (disabled) {
+      this.disabled.add(pluginId);
+    } else {
+      this.disabled.delete(pluginId);
+    }
   }
 
   /**

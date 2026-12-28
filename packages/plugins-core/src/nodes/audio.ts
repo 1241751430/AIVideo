@@ -65,7 +65,7 @@ export const audioTtsNode = defineNode({
     { name: "audio", type: "json" },
     { name: "storyboard", type: "storyboard" }
   ],
-  flags: { remote: false },
+  flags: { remote: true },
   async execute({ inputs, context }) {
     const storyboard = await readArtifactJson<StoryboardLike>(context, inputs.storyboard);
     const script = inputs.script ? await readArtifactJson<{ roles?: Array<{ id: string; name: string; voice?: string; appearance?: string }> }>(context, inputs.script) : undefined;
@@ -126,6 +126,9 @@ export const audioTtsNode = defineNode({
             meta: { shotId: shot.id },
             provenance: { kind: "ai_generated", provider: provider.id }
           });
+        }
+        if (provider.isRemote) {
+          context.reportUsage?.({ provider: provider.id, unit: "call", amount: 1 });
         }
         context.log(`镜头 ${shot.id} 配音完成`);
       } catch (error) {

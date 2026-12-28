@@ -114,7 +114,7 @@ export const judgeVlmNode = defineNode({
     { name: "storyboard", type: "storyboard" }
   ],
   outputs: [{ name: "scores", type: "json" }],
-  flags: { remote: false },
+  flags: { remote: true },
   async execute({ inputs, values, context }) {
     const provider = providersFor(context.profile).vision;
     const labels = Array.isArray(values.dimensions)

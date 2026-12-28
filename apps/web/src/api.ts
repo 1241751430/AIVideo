@@ -246,6 +246,8 @@ export const api = {
   installPlugin: (source: string) => request<{ ok: boolean; plugins: PluginInfo[] }>("/api/plugins/install", { method: "POST", body: JSON.stringify({ source }) }),
   togglePlugin: (id: string, enabled: boolean) =>
     request<{ ok: boolean; plugins: PluginInfo[] }>(`/api/plugins/${encodeURIComponent(id)}/toggle`, { method: "POST", body: JSON.stringify({ enabled }) }),
+  reloadPlugin: (id: string) =>
+    request<{ ok: boolean; plugins: PluginInfo[] }>(`/api/plugins/${encodeURIComponent(id)}/reload`, { method: "POST" }),
   removePlugin: (id: string) => request<{ ok: boolean }>(`/api/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
   providers: () => request<ProvidersResponse>("/api/providers"),
   testProviders: (profile?: string, live = false) =>

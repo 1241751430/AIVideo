@@ -304,6 +304,7 @@ export function apiRoutes(deps: ApiDeps): Hono {
       "INSERT INTO settings (key, value) VALUES ('disabledPlugins', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       JSON.stringify([...disabled])
     );
+    plugins.setDisabled(id, !next);
     await plugins.reload(id);
     persistPlugins(db, plugins);
     return c.json({ ok: true, plugins: plugins.list() });

@@ -71,10 +71,9 @@ workflows/             内置工作流模板 JSON
 | 路径 | 作用 |
 |---|---|
 | `data/db.sqlite` | runs / node_executions / run_events / artifacts / cache / workflows / plugins / costs / settings |
-| `data/cas/` | 内容寻址产物（图片、视频、音频、JSON），按 sha256 去重 |
+| `data/cas/` | 内容寻址产物（图片、视频、音频、JSON、上传文件），按 sha256 去重 |
 | `data/plugins/` | 已安装插件（本地目录拷贝 + npm 包 `node_modules/` + `.venvs/`） |
-| `data/work/` | 每次运行的临时工作目录，启动/结束时清理 |
-| `data/uploads/` | 上传的参考图等原始文件 |
+| `data/work/` | 每次运行的临时工作目录，运行结束即清理 |
 | `data/secrets.env` | 设置页写入的密钥（0600） |
 
 ---
@@ -124,7 +123,7 @@ interface NodeDefinition {
 }
 ```
 
-- `remote`：会出网/花钱；执行前过预算闸门，执行后记成本账本。
+- `remote`：可能调用远端模型并产生费用（未配置远端模型时节点自己走本地兜底并在日志说明）；执行前过预算闸门，执行后记成本账本。
 - `cache: false`：禁用缓存。
 - `isOutput`: 默认运行目标（「运行」不指定目标时自动取所有输出节点的祖先闭包）。
 
@@ -258,7 +257,7 @@ def reverse_text(inputs, values, context):
 | `./aivideo serve [--port 8787]` | 启动平台工作台（浏览器 + REST API + SSE） |
 | `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--timeout 秒]` | 无头执行并等待完成；`--input` 支持 `brief.theme=...`、`brief.durationSeconds=20`、`flag=true` |
 | `./aivideo validate <workflow.json>` | 校验类型 / 端口 / 环路 / 参数约束 |
-| `./aivideo node list [--q 关键字]` | 列出全部节点（`$remote` 标付费，`⇤OUT` 标输出节点） |
+| `./aivideo node list [--q 关键字]` | 列出全部节点（`$remote` 标可能产生远端调用，`⇤OUT` 标输出节点） |
 | `./aivideo plugin list\|install <源>\|remove <id>` | 插件管理 |
 | `./aivideo workflow list\|import <json>\|build <dsl.ts> [-o out.json]` | 工作流管理 |
 | `./aivideo providers test [--profile p] [--live]` | 校验 provider 配置；`--live` 真实调用一次 |
@@ -274,8 +273,8 @@ def reverse_text(inputs, values, context):
 
 `./aivideo serve` 后打开 `http://127.0.0.1:8787`，无登录（见「边界」）：
 
-- **工作流库**：内置模板卡片 + 用户工作流；新建、导入、删除、一键运行；选「一键出片」等含 `core.input.brief` 的模板会弹出快捷出片表单。
-- **画布编辑器**（hash 路由 `#/editor/<id>`）：`@xyflow/react` 节点画布，左侧节点面板（分类 + 搜索）、自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）、右侧检查器（参数、说明、输出值/预览）。支持校验、保存、另存（内置模板不可覆盖，保存自动另存副本）、导入/导出 JSON、运行到选中节点、取消、重试失败节点；底部运行面板实时显示节点状态、进度与日志（SSE + 断线补拉）。
+- **工作流库**：内置模板卡片 + 用户工作流；新建、导入、删除、一键运行。
+- **画布编辑器**（hash 路由 `#/editor/<id>`）：`@xyflow/react` 节点画布，左侧节点面板（分类 + 搜索）、自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）、右侧检查器（参数、说明、输出值/预览）。支持校验、保存、另存（内置模板不可覆盖，保存自动另存副本）、导入/导出 JSON、快捷出片表单（由 `core.input.brief` 节点派生）、「运行到此处」（只跑选中节点及其上游）、取消；底部运行面板实时显示节点状态、进度与日志（SSE + 断线补拉）。
 - **运行记录**（`#/runs/<id>`）：左侧历史、右侧逐节点时间线（缓存命中 / 成本 / 错误 / 产物灯箱和下载 / 实时日志）。
 - **插件**（`#/plugins`）：安装、启停、重载、卸载；列出每个插件提供的节点。
 - **设置**（`#/settings`）：当前 profile 各能力对应的 provider、密钥填写（写入 `data/secrets.env`）、连接测试、run 并发、月度预算闸门、成本汇总。
@@ -290,7 +289,7 @@ def reverse_text(inputs, values, context):
 - 出厂内置：`local-rule-text`、`local-say`（macOS `say`）、`noop-image`、`noop-video`、`local-library-music`（读 `assets/bgm-library/`，没有就明说不配乐）；远端 OpenAI 兼容（OpenAI、DashScope、火山引擎）文本/图像/视觉，火山引擎 Seedance 视频与 Ark TTS。
 - `vision` 能力供 `core.judge.vlm` 使用；新增 `openai-vision`、`volcengine-vision`。
 - 视频请求支持 `audio: "native"`（Seedance 2.0 原生音画）、参考图角色（`reference_image`，最多 9 张）、显式首尾帧。
-- Provider 返回 `usage` 与可选 `pricing`，成本账本据此计价；`remote` 节点执行前过预算闸门（`settings.budgetUsd`，按月累计，`<=0` 不限）。
+- 会调用远端模型/会花钱的节点标了 `remote`，执行前过预算闸门（`settings.budgetUsd`，按本月累计，`<=0` 不限）；Provider 返回 `usage`，配置了 `pricing.perUnitUsd` 时账本按用量折美元（未配定价则记 `$0`，只记用量）。
 
 环境变量见 [`.env.example`](./.env.example)：`OPENAI_API_KEY / OPENAI_MODEL / OPENAI_IMAGE_MODEL / OPENAI_VISION_MODEL`、`DASHSCOPE_*`、`ARK_API_KEY / ARK_MODEL / ARK_IMAGE_MODEL / ARK_VIDEO_MODEL / ARK_VISION_MODEL`、`ARK_TTS_APP_ID / ARK_TTS_ACCESS_KEY / ARK_TTS_VOICE`。
 
@@ -333,6 +332,7 @@ pnpm --filter @aivideo/web dev      # Vite 开发服（/api 代理到 8787）
 
 - **无鉴权、单用户**：服务默认只监听 `127.0.0.1`；本阶段不做登录/多租户（接口保留 `workspace_id` 恒为 `local`）。不要直接暴露到公网。
 - **不做插件沙箱**：TS 插件进程内运行，Python 插件以当前用户身份起子进程。
+- **插件暂不能新增 Provider**：清单里的 `providers` 字段与 `registerProvider(api)` 已预留，但服务端还没接线；新模型目前靠 `aivideo.config.yaml` 配置 + `@aivideo/providers` 自带 type。
 - **本阶段不写测试用例**（按项目决策，后续按波次补）。
 - 多机分布式调度、云端托管不在范围内。
 

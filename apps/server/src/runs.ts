@@ -6,6 +6,7 @@
  * @see https://github.com/1241751430/AIVideo.git
  */
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   executeWorkflow,
@@ -88,7 +89,7 @@ export class RunService {
   private readonly active = new Map<string, ActiveRun>();
   private readonly sinks = new Map<string, Set<RunEventSink>>();
   private readonly seqByRun = new Map<string, number>();
-  private readonly maxConcurrent: number;
+  private maxConcurrent: number;
   private readonly graphConcurrency: number;
 
   /**
@@ -104,9 +105,10 @@ export class RunService {
       workRoot: string;
     }
   ) {
-    const settings = this.settings();
-    this.maxConcurrent = Number(settings.concurrency) || 1;
+    this.maxConcurrent = 1;
     this.graphConcurrency = Number(process.env.AIVIDEO_GRAPH_CONCURRENCY) || 4;
+    // settings() 会同步并发上限，确保构造期就按库里的值调度。
+    this.settings();
   }
 
   /**
@@ -115,7 +117,10 @@ export class RunService {
    */
   settings(): Record<string, string> {
     const rows = this.deps.db.all<{ key: string; value: string }>("SELECT key, value FROM settings");
-    return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+    const next = Object.fromEntries(rows.map((row) => [row.key, row.value]));
+    // 并发设置随时可改：每次读取都同步到调度器，并试着拉起排队中的 run。
+    this.maxConcurrent = Math.max(1, Number(next.concurrency) || 1);
+    return next;
   }
 
   /**
@@ -128,6 +133,9 @@ export class RunService {
       key,
       typeof value === "string" ? value : JSON.stringify(value)
     );
+    // 改并发后立即按新上限调度（调大后排队中的 run 马上能跑起来）。
+    this.settings();
+    this.pump();
   }
 
   /**
@@ -517,7 +525,9 @@ export class RunService {
       if (!Number.isFinite(budget) || budget <= 0) {
         return;
       }
-      const spent = this.deps.db.get<{ total: number }>("SELECT COALESCE(SUM(usd), 0) AS total FROM costs")?.total ?? 0;
+      const monthStart = `${new Date().toISOString().slice(0, 7)}-01T00:00:00.000Z`;
+      const spent =
+        this.deps.db.get<{ total: number }>("SELECT COALESCE(SUM(usd), 0) AS total FROM costs WHERE at >= ?", monthStart)?.total ?? 0;
       const runCost = [...costsByNode.values()].reduce((sum, item) => sum + item, 0);
       if (spent + runCost >= budget) {
         throw new Error(`预算已用尽：已记账 $${(spent + runCost).toFixed(4)} ≥ 预算 $${budget.toFixed(2)}；付费节点 ${def.title}（${nodeId}）被拦截`);
@@ -575,6 +585,12 @@ export class RunService {
       error ?? null,
       runId
     );
+    // 运行结束即清理本次 run 的临时工作目录：产物已进 CAS，留在 data/work 只会持续吃盘。
+    try {
+      rmSync(join(this.deps.workRoot, runId), { recursive: true, force: true });
+    } catch {
+      // 清理失败不影响状态落库
+    }
   }
 
   /**

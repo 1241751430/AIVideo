@@ -128,6 +128,7 @@ export const skillSelectNode = defineNode({
     { name: "skill", type: "skill" },
     { name: "brief", type: "brief" }
   ],
+  flags: { remote: true },
   async execute({ inputs, context }) {
     const seed = (await readArtifactJson<BriefSeed>(context, inputs.brief));
     const providers = providersFor(context.profile);
@@ -140,7 +141,22 @@ export const skillSelectNode = defineNode({
       }
       skill = found;
     } else {
-      skill = await selectSkill(request, providers);
+      // 远端分类是否真的发出，取决于 selectSkill 内部走没走模型：包一层生成函数拿到事实，再记账。
+      let usedRemoteText = false;
+      let selection = providers;
+      if (providers.text?.isRemote) {
+        const text = providers.text;
+        const wrapped = Object.create(text) as typeof text;
+        wrapped.generateText = async (input) => {
+          usedRemoteText = true;
+          return text.generateText(input);
+        };
+        selection = { ...providers, text: wrapped };
+      }
+      skill = await selectSkill(request, selection);
+      if (usedRemoteText && providers.text) {
+        context.reportUsage?.({ provider: providers.text.id, unit: "call", amount: 1 });
+      }
     }
     const brief = buildBrief(request, skill);
     return { skill, brief: { ...brief, imageRefs: seed.imageRefs ?? [] } };
@@ -161,7 +177,7 @@ export const scriptGenerateNode = defineNode({
     { name: "script", type: "script" },
     { name: "brief", type: "brief" }
   ],
-  flags: { remote: false },
+  flags: { remote: true },
   async execute({ inputs, context }) {
     const brief = await readArtifactJson<BriefDocument & { imageRefs?: BriefSeed["imageRefs"] }>(context, inputs.brief);
     const skill = (await readArtifactJson<SkillDefinition>(context, inputs.skill)) ?? getSkillById(brief.selectedSkillId);

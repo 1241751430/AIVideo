@@ -191,7 +191,7 @@ export const videoGenerateNode = defineNode({
     { name: "videos", type: "json" },
     { name: "storyboard", type: "storyboard" }
   ],
-  flags: { remote: false },
+  flags: { remote: true },
   async execute({ inputs, values, context }) {
     const storyboard = await readArtifactJson<StoryboardLike>(context, inputs.storyboard);
     const brief = inputs.brief ? await readArtifactJson<BriefSeed>(context, inputs.brief) : undefined;

@@ -71,10 +71,9 @@ Runtime directory `data/` (gitignored):
 | Path | Purpose |
 |---|---|
 | `data/db.sqlite` | runs / node_executions / run_events / artifacts / cache / workflows / plugins / costs / settings |
-| `data/cas/` | content-addressed artifacts (images, video, audio, JSON), deduplicated by sha256 |
+| `data/cas/` | content-addressed artifacts (images, video, audio, JSON, uploads), deduplicated by sha256 |
 | `data/plugins/` | installed plugins (local copies + npm `node_modules/` + `.venvs/`) |
-| `data/work/` | per-run temporary work dirs, cleaned on start/exit |
-| `data/uploads/` | uploaded reference images and other raw files |
+| `data/work/` | per-run temporary work dirs, removed as soon as a run finishes |
 | `data/secrets.env` | keys saved from the Settings page (0600) |
 
 ---
@@ -258,7 +257,7 @@ Bridge protocol (NDJSON over stdio, `PROTOCOL_VERSION = 1`): host → plugin `in
 | `./aivideo serve [--port 8787]` | start the workbench (browser + REST API + SSE) |
 | `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--timeout sec]` | run headless and wait; `--input` accepts `brief.theme=...`, `brief.durationSeconds=20`, `flag=true` |
 | `./aivideo validate <workflow.json>` | validate types / ports / cycles / widget constraints |
-| `./aivideo node list [--q keyword]` | list all nodes (`$remote` = paid, `⇤OUT` = output node) |
+| `./aivideo node list [--q keyword]` | list all nodes (`$remote` = may call a remote model, `⇤OUT` = output node) |
 | `./aivideo plugin list\|install <source>\|remove <id>` | plugin management |
 | `./aivideo workflow list\|import <json>\|build <dsl.ts> [-o out.json]` | workflow management |
 | `./aivideo providers test [--profile p] [--live]` | check provider config; `--live` makes a real call |
@@ -274,8 +273,8 @@ The `./aivideo` script is a thin wrapper: it creates `.env`, builds on demand an
 
 After `./aivideo serve`, open `http://127.0.0.1:8787` — no login (see Boundaries):
 
-- **Workflow library**: template cards plus user workflows; create, import, delete, run. Templates containing `core.input.brief` open the quick-create form.
-- **Canvas editor** (`#/editor/<id>`): `@xyflow/react` canvas, node palette on the left (categories + search), custom nodes (colour-coded typed ports, inline widgets, media thumbnails, status badges), inspector on the right (values, description, outputs/preview). Validate, save, save-as (built-ins are never overwritten — saving forks a copy), import/export JSON, run to a selected node, cancel, retry failed nodes; a bottom run panel shows node status, progress and logs live (SSE with reconnect backfill).
+- **Workflow library**: template cards plus user workflows; create, import, delete, run.
+- **Canvas editor** (`#/editor/<id>`): `@xyflow/react` canvas, node palette on the left (categories + search), custom nodes (colour-coded typed ports, inline widgets, media thumbnails, status badges), inspector on the right (values, description, outputs/preview). Validate, save, save-as (built-ins are never overwritten — saving forks a copy), import/export JSON, the quick-create form (derived from the `core.input.brief` node), "run to this node" (executes only the selection and its ancestors), cancel; a bottom run panel shows node status, progress and logs live (SSE with reconnect backfill).
 - **Runs** (`#/runs/<id>`): history on the left, per-node timeline on the right (cache hits, cost, errors, artifact lightbox/download, live log).
 - **Plugins** (`#/plugins`): install, enable/disable, reload, remove; each plugin lists its nodes.
 - **Settings** (`#/settings`): provider per capability for the active profile, key entry (written to `data/secrets.env`), connectivity tests, run concurrency, monthly budget gate, cost summary.
@@ -290,7 +289,7 @@ After `./aivideo serve`, open `http://127.0.0.1:8787` — no login (see Boundari
 - Built in: `local-rule-text`, `local-say` (macOS `say`), `noop-image`, `noop-video`, `local-library-music` (reads `assets/bgm-library/`, says so when empty); remote OpenAI-compatible text/image/vision (OpenAI, DashScope, Volcengine), Volcengine Seedance video and Ark TTS.
 - `vision` powers `core.judge.vlm`; `openai-vision` and `volcengine-vision` ship in the default config.
 - Video requests support `audio: "native"` (Seedance 2.0 native audio), reference-image characters (`reference_image`, up to 9), and explicit first/last frames.
-- Providers return `usage` and optional `pricing`; the cost ledger uses them, and `remote` nodes pass the budget gate first (`settings.budgetUsd`, month-to-date, `<=0` unlimited).
+- Nodes that call a remote model and can cost money are flagged `remote` and pass the budget gate first (`settings.budgetUsd`, month-to-date, `<=0` unlimited); providers return `usage`, and the ledger converts it to USD when `pricing.perUnitUsd` is configured (otherwise it records usage at `$0`).
 
 Environment variables are in [`.env.example`](./.env.example): `OPENAI_API_KEY / OPENAI_MODEL / OPENAI_IMAGE_MODEL / OPENAI_VISION_MODEL`, `DASHSCOPE_*`, `ARK_API_KEY / ARK_MODEL / ARK_IMAGE_MODEL / ARK_VIDEO_MODEL / ARK_VISION_MODEL`, `ARK_TTS_APP_ID / ARK_TTS_ACCESS_KEY / ARK_TTS_VOICE`.
 
@@ -333,6 +332,7 @@ Dependency order (bottom-up): `shared → core → {graph, providers} → {node-
 
 - **No auth, single user**: the server binds `127.0.0.1` by default; no login or multi-tenancy in this phase (the API keeps `workspace_id`, always `local`). Do not expose it publicly.
 - **No plugin sandbox**: TS plugins run in-process, Python plugins spawn child processes as your user.
+- **Plugins cannot add providers yet**: the manifest `providers` field and `registerProvider(api)` are reserved but not wired on the server; new models come from `aivideo.config.yaml` plus the built-in `@aivideo/providers` types.
 - **No test suite in this phase** (a project decision; to be added in later waves).
 - Distributed multi-machine scheduling and cloud hosting are out of scope.
 

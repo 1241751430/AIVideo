@@ -446,7 +446,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     }
   }, [workflow, toast, onSaved]);
 
-  const startRun = useCallback(async () => {
+  const startRun = useCallback(async (targetNodeIds?: string[]) => {
     if (!workflow) {
       return;
     }
@@ -461,7 +461,11 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     setNodeStates({});
     unsubscribeRef.current?.();
     try {
-      const result = await api.createRun({ workflow, inputs: showQuick ? quickValues : undefined });
+      const result = await api.createRun({
+        workflow,
+        inputs: showQuick ? quickValues : undefined,
+        ...(targetNodeIds && targetNodeIds.length > 0 ? { targetNodeIds } : {})
+      });
       const id = result.run.id;
       setRunId(id);
       setRunStatus("queued");
@@ -580,7 +584,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
                   <div className="t">{def.title}</div>
                   <div className="s">{def.type}</div>
                   <div className="row" style={{ marginTop: 4, flexWrap: "wrap" }}>
-                    {def.flags?.remote && <span className="badge warn">付费</span>}
+                    {def.flags?.remote && <span className="badge warn" title="可能调用远端模型并产生费用（未配置远端模型时本地兜底）">远端</span>}
                     {def.flags?.isOutput && <span className="badge ok">输出</span>}
                     {def.flags?.review && <span className="badge info">人工确认</span>}
                   </div>
@@ -760,9 +764,14 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
         <div className="side-panel-header">
           <span>检查器</span>
           {selectedNode && (
-            <button className="btn sm danger" onClick={() => deleteNode(selectedNode.id)} title="删除节点">
-              删除
-            </button>
+            <>
+              <button className="btn sm" onClick={() => void startRun([selectedNode.id])} title="只运行到选中的节点（其上游按依赖执行，其余分支不跑）">
+                <Play size={12} /> 运行到此处
+              </button>
+              <button className="btn sm danger" onClick={() => deleteNode(selectedNode.id)} title="删除节点">
+                删除
+              </button>
+            </>
           )}
         </div>
         <div className="side-panel-body">
@@ -773,7 +782,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
               <div className="row" style={{ marginBottom: 8 }}>
                 <strong>{selectedDef.title}</strong>
                 <span className="badge">{selectedDef.category}</span>
-                {selectedDef.flags?.remote && <span className="badge warn">付费</span>}
+                {selectedDef.flags?.remote && <span className="badge warn" title="可能调用远端模型并产生费用（未配置远端模型时本地兜底）">远端</span>}
               </div>
               <div className="mono dim" style={{ marginBottom: 4 }}>{selectedDef.type}</div>
               {selectedDef.description && <div className="muted" style={{ marginBottom: 12 }}>{selectedDef.description}</div>}

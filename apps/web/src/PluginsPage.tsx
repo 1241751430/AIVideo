@@ -6,7 +6,7 @@
  * @see https://github.com/1241751430/AIVideo.git
  */
 import { useEffect, useState } from "react";
-import { Download, RefreshCw, Trash2 } from "lucide-react";
+import { Download, RefreshCw, RotateCw, Trash2 } from "lucide-react";
 import { api, type NodeDefinition, type PluginInfo } from "./api";
 import { useToast } from "./ui";
 
@@ -57,6 +57,17 @@ export default function PluginsPage({ nodes, refreshKey, onChanged }: PluginsPro
     try {
       await api.togglePlugin(plugin.manifest.id, !plugin.enabled);
       toast(plugin.enabled ? "已禁用" : "已启用", "ok");
+      reload();
+      onChanged();
+    } catch (error) {
+      toast((error as Error).message, "err");
+    }
+  };
+
+  const reloadPlugin = async (plugin: PluginInfo): Promise<void> => {
+    try {
+      await api.reloadPlugin(plugin.manifest.id);
+      toast("已重载", "ok");
       reload();
       onChanged();
     } catch (error) {
@@ -125,6 +136,9 @@ export default function PluginsPage({ nodes, refreshKey, onChanged }: PluginsPro
                 </span>
                 <span className="badge info">{plugin.kind === "npm" ? "npm" : "本地目录"}</span>
                 <div className="spacer" />
+                <button className="btn sm" onClick={() => void reloadPlugin(plugin)} title="重载（重新加载清单、TS 入口与 Python 桥）">
+                  <RotateCw size={13} /> 重载
+                </button>
                 <button className="btn sm" onClick={() => void toggle(plugin)}>
                   {plugin.enabled ? "禁用" : "启用"}
                 </button>

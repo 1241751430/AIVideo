@@ -74,6 +74,7 @@ workflows/             内置工作流模板 JSON
 | `data/cas/` | 内容寻址产物（图片、视频、音频、JSON、上传文件），按 sha256 去重 |
 | `data/plugins/` | 已安装插件（本地目录拷贝 + npm 包 `node_modules/` + `.venvs/`） |
 | `data/work/` | 每次运行的临时工作目录，运行结束即清理 |
+| `data/remote-tasks/` | 远端视频任务日志（任务指纹 → taskId），进程重启后同镜续跑、避免重复下单 |
 | `data/secrets.env` | 设置页写入的密钥（0600） |
 
 ---
@@ -132,7 +133,7 @@ interface NodeDefinition {
 - 校验：必填未接、端口不存在/方向错/类型不兼容、环路、widget 约束（数字范围、select 选项、必填文本）。
 - 调度：依赖计数 + 就绪队列，图内并发默认 4（`AIVIDEO_GRAPH_CONCURRENCY`）；服务端同时跑的 run 默认 1 个（设置页可改）。
 - 缓存：`sha256( nodeType@version | stableStringify(values) | 输入指纹 | 远端 profile 环境指纹 )`。命中标 `cached`，不调用执行器、不花钱；改一个参数只重跑受影响的下游。
-- 事件：`run.started / node.started / node.progress / node.log / node.finished / node.failed / run.finished / run.failed / run.cancelled`，落库并可由 SSE（`Last-Event-ID` 重放）订阅。
+- 事件：`run.started / node.started / node.progress / node.log / node.review / node.finished / node.failed / node.skipped / run.finished / run.failed / run.cancelled`，落库并可由 SSE（`Last-Event-ID` 重放）订阅。
 
 ---
 
@@ -211,6 +212,8 @@ export default workflow("字幕速成", (w) => {
 
 也可以在「插件」页填写来源安装、启停（落库 `settings.disabledPlugins`）、重载、卸载。Python 插件桥是常驻子进程，改动后点「重载」即可热更新，不用重启服务。
 
+插件还能声明带 `providers` 的模型提供者（清单字段或 `register(api).registerProvider()`，工厂模块导出 `default (id, config) => provider` 或 `createProvider`）和 `workflows` 工作流模板（如 `["workflows/*.json"]`）。两者都随插件加载/启停/卸载同步：Provider 登记进 `@aivideo/providers` 注册表并在停用时回收；插件工作流以 `plugin_id` 落库，启停/卸载时随之出现或消失。
+
 **TS 插件**（`plugins/examples/echo-ts`）：
 
 ```js
@@ -255,7 +258,7 @@ def reverse_text(inputs, values, context):
 | 命令 | 说明 |
 |---|---|
 | `./aivideo serve [--port 8787]` | 启动平台工作台（浏览器 + REST API + SSE） |
-| `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--timeout 秒]` | 无头执行并等待完成；`--input` 支持 `brief.theme=...`、`brief.durationSeconds=20`、`flag=true` |
+| `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--guided] [--timeout 秒]` | 无头执行并等待完成；`--input` 支持 `brief.theme=...`、`brief.durationSeconds=20`、`flag=true`；`--guided` 分步确认（每个节点执行前在终端询问放行/拒绝） |
 | `./aivideo validate <workflow.json>` | 校验类型 / 端口 / 环路 / 参数约束 |
 | `./aivideo node list [--q 关键字]` | 列出全部节点（`$remote` 标可能产生远端调用，`⇤OUT` 标输出节点） |
 | `./aivideo plugin list\|install <源>\|remove <id>` | 插件管理 |
@@ -274,8 +277,8 @@ def reverse_text(inputs, values, context):
 `./aivideo serve` 后打开 `http://127.0.0.1:8787`，无登录（见「边界」）：
 
 - **工作流库**：内置模板卡片 + 用户工作流；新建、导入、删除、一键运行。
-- **画布编辑器**（hash 路由 `#/editor/<id>`）：`@xyflow/react` 节点画布，左侧节点面板（分类 + 搜索）、自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）、右侧检查器（参数、说明、输出值/预览）。支持校验、保存、另存（内置模板不可覆盖，保存自动另存副本）、导入/导出 JSON、快捷出片表单（由 `core.input.brief` 节点派生）、「运行到此处」（只跑选中节点及其上游）、取消；底部运行面板实时显示节点状态、进度与日志（SSE + 断线补拉）。
-- **运行记录**（`#/runs/<id>`）：左侧历史、右侧逐节点时间线（缓存命中 / 成本 / 错误 / 产物灯箱和下载 / 实时日志）。
+- **画布编辑器**（hash 路由 `#/editor/<id>`）：`@xyflow/react` 节点画布，左侧节点面板（分类 + 搜索）、自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）、右侧检查器（参数、说明、输出值/预览）。支持校验、保存、另存（内置模板/插件模板不可覆盖，保存自动另存副本）、导入/导出 JSON、快捷出片表单（由 `core.input.brief` 节点派生，其中 `images` 参数是参考图上传控件）、「运行到此处」（只跑选中节点及其上游）、「分步确认」（每个节点执行前暂停，在运行面板放行/拒绝）、取消；底部运行面板实时显示节点状态、进度与日志（SSE + 断线补拉）。
+- **运行记录**（`#/runs/<id>`）：左侧历史、右侧逐节点时间线（缓存命中 / 成本 / 错误 / 产物灯箱和下载 / 实时日志）；分步确认的 run 显示「等待确认」与放行/拒绝按钮。
 - **插件**（`#/plugins`）：安装、启停、重载、卸载；列出每个插件提供的节点。
 - **设置**（`#/settings`）：当前 profile 各能力对应的 provider、密钥填写（写入 `data/secrets.env`）、连接测试、run 并发、月度预算闸门、成本汇总。
 - 顶栏健康灯轮询 `/api/healthz`。
@@ -309,7 +312,7 @@ BGM 素材库：把曲目放进 `assets/bgm-library/`（目录与说明在仓库
 
 ## API 摘要
 
-`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`、`GET|PUT|DELETE /api/workflows/:id`、`POST /api/workflows/validate|import`、`GET /api/workflows/:id/export` · `GET|POST /api/runs`、`GET /api/runs/:id`、`GET /api/runs/:id/events`（SSE）、`POST /api/runs/:id/cancel|retry`、`DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]`（Range 流）、`POST /api/uploads` · `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/:id/reload|toggle`、`DELETE /api/plugins/:id` · `GET /api/providers`、`POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
+`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`、`GET|PUT|DELETE /api/workflows/:id`、`POST /api/workflows/validate|import`、`GET /api/workflows/:id/export` · `GET|POST /api/runs`（body 可带 `guided: true`）、`GET /api/runs/:id`、`GET /api/runs/:id/events`（SSE）、`POST /api/runs/:id/cancel|retry|confirm`、`DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]`（Range 流）、`POST /api/uploads` · `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/:id/reload|toggle`、`DELETE /api/plugins/:id` · `GET /api/providers`、`POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
 
 ---
 
@@ -332,7 +335,7 @@ pnpm --filter @aivideo/web dev      # Vite 开发服（/api 代理到 8787）
 
 - **无鉴权、单用户**：服务默认只监听 `127.0.0.1`；本阶段不做登录/多租户（接口保留 `workspace_id` 恒为 `local`）。不要直接暴露到公网。
 - **不做插件沙箱**：TS 插件进程内运行，Python 插件以当前用户身份起子进程。
-- **插件暂不能新增 Provider**：清单里的 `providers` 字段与 `registerProvider(api)` 已预留，但服务端还没接线；新模型目前靠 `aivideo.config.yaml` 配置 + `@aivideo/providers` 自带 type。
+- **插件可以新增 Provider**：插件清单的 `providers` 字段与 `registerProvider(api)` 在插件加载时同步进 `@aivideo/providers` 注册表（`apps/server/src/plugin-providers.ts`），卸载/禁用/重载时回收并以插件清单为准重新登记；Provider 工厂是插件目录内的 ESM 模块，导出 `default (id, config) => provider` 或 `createProvider(id, config)`，然后在 `aivideo.config.yaml` 的 `providers` 里按 `type` 引用。
 - **本阶段不写测试用例**（按项目决策，后续按波次补）。
 - 多机分布式调度、云端托管不在范围内。
 

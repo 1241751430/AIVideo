@@ -137,6 +137,7 @@ export function apiRoutes(deps: ApiDeps): Hono {
       inputs?: Record<string, Record<string, unknown>>;
       profile?: string;
       targetNodeIds?: string[];
+      guided?: boolean;
     } | null;
     if (!body) {
       return c.json({ error: "invalid body" }, 400);

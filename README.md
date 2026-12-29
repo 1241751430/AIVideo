@@ -74,6 +74,7 @@ Runtime directory `data/` (gitignored):
 | `data/cas/` | content-addressed artifacts (images, video, audio, JSON, uploads), deduplicated by sha256 |
 | `data/plugins/` | installed plugins (local copies + npm `node_modules/` + `.venvs/`) |
 | `data/work/` | per-run temporary work dirs, removed as soon as a run finishes |
+| `data/remote-tasks/` | remote video task journal (fingerprint → taskId) so a restart resumes paid shots instead of re-ordering them |
 | `data/secrets.env` | keys saved from the Settings page (0600) |
 
 ---
@@ -132,7 +133,7 @@ interface NodeDefinition {
 - Validation: missing required inputs, unknown / misdirected / incompatible ports, cycles, widget constraints (number ranges, select options, required text).
 - Scheduling: dependency counting with a ready queue, in-graph concurrency 4 by default (`AIVIDEO_GRAPH_CONCURRENCY`); the server runs 1 run concurrently by default (configurable in Settings).
 - Cache key: `sha256( nodeType@version | stableStringify(values) | input fingerprints | remote profile environment )`. Hits are marked `cached`, skip the executor, and cost nothing; changing one parameter reruns only the affected subgraph.
-- Events: `run.started / node.started / node.progress / node.log / node.finished / node.failed / run.finished / run.failed / run.cancelled`, persisted and available over SSE with `Last-Event-ID` replay.
+- Events: `run.started / node.started / node.progress / node.log / node.review / node.finished / node.failed / node.skipped / run.finished / run.failed / run.cancelled`, persisted and available over SSE with `Last-Event-ID` replay.
 
 ---
 
@@ -211,6 +212,8 @@ A plugin is a directory or npm package with `aivideo.plugin.json` at its root:
 
 The Plugins page can also install from a source, enable/disable (persisted in `settings.disabledPlugins`), reload and remove. Python plugin bridges stay alive; reload picks up edits without restarting the server.
 
+Plugins may also declare model providers (`providers` in the manifest or `register(api).registerProvider()`, with the factory module exporting `default (id, config) => provider` or `createProvider`) and workflow templates (`workflows`, e.g. `["workflows/*.json"]`). Both follow the plugin's lifecycle: providers are registered in the `@aivideo/providers` registries and recycled when the plugin is disabled/removed; plugin workflows are stored with `plugin_id` and appear or disappear with the plugin.
+
 **TS plugin** (`plugins/examples/echo-ts`):
 
 ```js
@@ -255,7 +258,7 @@ Bridge protocol (NDJSON over stdio, `PROTOCOL_VERSION = 1`): host → plugin `in
 | Command | Description |
 |---|---|
 | `./aivideo serve [--port 8787]` | start the workbench (browser + REST API + SSE) |
-| `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--timeout sec]` | run headless and wait; `--input` accepts `brief.theme=...`, `brief.durationSeconds=20`, `flag=true` |
+| `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--guided] [--timeout sec]` | run headless and wait; `--input` accepts `brief.theme=...`, `brief.durationSeconds=20`, `flag=true`; `--guided` pauses before each node and asks allow/reject in the terminal |
 | `./aivideo validate <workflow.json>` | validate types / ports / cycles / widget constraints |
 | `./aivideo node list [--q keyword]` | list all nodes (`$remote` = may call a remote model, `⇤OUT` = output node) |
 | `./aivideo plugin list\|install <source>\|remove <id>` | plugin management |
@@ -274,8 +277,8 @@ The `./aivideo` script is a thin wrapper: it creates `.env`, builds on demand an
 After `./aivideo serve`, open `http://127.0.0.1:8787` — no login (see Boundaries):
 
 - **Workflow library**: template cards plus user workflows; create, import, delete, run.
-- **Canvas editor** (`#/editor/<id>`): `@xyflow/react` canvas, node palette on the left (categories + search), custom nodes (colour-coded typed ports, inline widgets, media thumbnails, status badges), inspector on the right (values, description, outputs/preview). Validate, save, save-as (built-ins are never overwritten — saving forks a copy), import/export JSON, the quick-create form (derived from the `core.input.brief` node), "run to this node" (executes only the selection and its ancestors), cancel; a bottom run panel shows node status, progress and logs live (SSE with reconnect backfill).
-- **Runs** (`#/runs/<id>`): history on the left, per-node timeline on the right (cache hits, cost, errors, artifact lightbox/download, live log).
+- **Canvas editor** (`#/editor/<id>`): `@xyflow/react` canvas, node palette on the left (categories + search), custom nodes (colour-coded typed ports, inline widgets, media thumbnails, status badges), inspector on the right (values, description, outputs/preview). Validate, save, save-as (built-in and plugin templates are never overwritten — saving forks a copy), import/export JSON, the quick-create form (derived from the `core.input.brief` node; its `images` field is a reference-image upload widget), "run to this node" (executes only the selection and its ancestors), "step confirm" (pauses before each node, allow/reject in the run panel), cancel; a bottom run panel shows node status, progress and logs live (SSE with reconnect backfill).
+- **Runs** (`#/runs/<id>`): history on the left, per-node timeline on the right (cache hits, cost, errors, artifact lightbox/download, live log); runs in step-confirm mode show "waiting for review" with allow/reject buttons.
 - **Plugins** (`#/plugins`): install, enable/disable, reload, remove; each plugin lists its nodes.
 - **Settings** (`#/settings`): provider per capability for the active profile, key entry (written to `data/secrets.env`), connectivity tests, run concurrency, monthly budget gate, cost summary.
 - A health light in the header polls `/api/healthz`.
@@ -309,7 +312,7 @@ BGM library: drop tracks into `assets/bgm-library/` (the directory and its READM
 
 ## API summary
 
-`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`, `GET|PUT|DELETE /api/workflows/:id`, `POST /api/workflows/validate|import`, `GET /api/workflows/:id/export` · `GET|POST /api/runs`, `GET /api/runs/:id`, `GET /api/runs/:id/events` (SSE), `POST /api/runs/:id/cancel|retry`, `DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]` (Range streaming), `POST /api/uploads` · `GET /api/plugins`, `POST /api/plugins/install`, `POST /api/plugins/:id/reload|toggle`, `DELETE /api/plugins/:id` · `GET /api/providers`, `POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
+`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`, `GET|PUT|DELETE /api/workflows/:id`, `POST /api/workflows/validate|import`, `GET /api/workflows/:id/export` · `GET|POST /api/runs` (body may carry `guided: true`), `GET /api/runs/:id`, `GET /api/runs/:id/events` (SSE), `POST /api/runs/:id/cancel|retry|confirm`, `DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]` (Range streaming), `POST /api/uploads` · `GET /api/plugins`, `POST /api/plugins/install`, `POST /api/plugins/:id/reload|toggle`, `DELETE /api/plugins/:id` · `GET /api/providers`, `POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
 
 ---
 
@@ -332,7 +335,7 @@ Dependency order (bottom-up): `shared → core → {graph, providers} → {node-
 
 - **No auth, single user**: the server binds `127.0.0.1` by default; no login or multi-tenancy in this phase (the API keeps `workspace_id`, always `local`). Do not expose it publicly.
 - **No plugin sandbox**: TS plugins run in-process, Python plugins spawn child processes as your user.
-- **Plugins cannot add providers yet**: the manifest `providers` field and `registerProvider(api)` are reserved but not wired on the server; new models come from `aivideo.config.yaml` plus the built-in `@aivideo/providers` types.
+- **Plugins can add providers**: the manifest `providers` field and `registerProvider(api)` are synchronised into the `@aivideo/providers` registries when plugins load (`apps/server/src/plugin-providers.ts`), and recycled on uninstall/disable/reload. A provider factory is an ESM module inside the plugin directory exporting `default (id, config) => provider` or `createProvider(id, config)`; reference it by `type` from `aivideo.config.yaml`.
 - **No test suite in this phase** (a project decision; to be added in later waves).
 - Distributed multi-machine scheduling and cloud hosting are out of scope.
 

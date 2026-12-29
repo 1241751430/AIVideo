@@ -42,7 +42,7 @@ plugins/examples/    两个示例插件（TS + Python）
 workflows/           内置模板工作流 JSON
 ```
 
-数据目录 `data/`：`db.sqlite`、`cas/`、`plugins/`（已安装插件与 `.venvs/`）、`work/<runId>/`（运行临时目录，run 结束即删）、`secrets.env`（0600，设置页写入）。上传的参考图不落 `data/uploads/`，直接吸入 CAS（`provenance.kind = user_uploaded`）。
+数据目录 `data/`：`db.sqlite`、`cas/`、`plugins/`（已安装插件与 `.venvs/`）、`work/<runId>/`（运行临时目录，run 结束即删）、`remote-tasks/`（远端视频任务 ID 日志，用于重启后续跑）、`secrets.env`（0600，设置页写入）。上传的参考图不落 `data/uploads/`，直接吸入 CAS（`provenance.kind = user_uploaded`）。
 
 ---
 
@@ -96,7 +96,7 @@ type WidgetSpec = { kind: "text" | "textarea" | "number" | "slider" | "select" |
 
 - `remote`：可能调用远端模型/产生费用的节点（未配置远端模型时节点自行本地兜底）；预算闸门与成本账本据此拦截与记账。
 - `cache: false`：禁止缓存（如随机取样节点）。
-- `review: true`：执行前暂停等待人工确认。图内核与执行宿主已支持 `host.review` 回调，但**服务端当前未接线**（没有 `review: true` 的内置节点，也没有确认 API）；后续做「分步确认」时补齐这一层即可。
+- `review: true`：执行前暂停等待人工确认。图内核在执行每个节点前检查 `def.flags?.review || node.review` 并调用 `host.review` 回调；服务端在 `guided` 运行模式下接入该回调（发 `node.review` 事件、run 置 `waiting`，等 `POST /api/runs/:id/confirm` 放行/拒绝）。工作流节点也可以单独标 `review: true`。
 - `isOutput: true`：默认执行目标。
 
 ### 3.4 校验（`validateWorkflow`）
@@ -114,7 +114,7 @@ type WidgetSpec = { kind: "text" | "textarea" | "number" | "slider" | "select" |
 - **调度**：依赖计数 + 就绪队列，默认并发 4（`AIVIDEO_GRAPH_CONCURRENCY`）。
 - **缓存键**：`sha256( nodeType + "@" + version + "|" + stableStringify(values) + "|" + 输入值指纹 )`；输入值指纹：产物按 `id`（即 sha256），结构化值按规范化 JSON。命中缓存直接取产物、标 `cached`、不调用执行器。
 - **运行上下文** `NodeContext`：`{ runId, nodeId, workDir, signal, log(msg), progress(0..1), getEnv(name), reportUsage(usage), artifacts }`；密钥统一走进程环境（`.env` / `data/secrets.env`），不单独下发 `secrets` 对象。
-- **事件**：`run.started / node.started / node.progress / node.log / node.finished(cached, output) / node.failed / run.finished / run.failed / run.cancelled`。
+- **事件**：`run.started / node.started / node.progress / node.log / node.review / node.finished(cached, output) / node.failed / node.skipped / run.finished / run.failed / run.cancelled`。
 - **错误策略**：节点失败只让自身与下游失败（下游标 `skipped`），其余分支继续；`retry` 只强制重跑失败节点，祖先照常走缓存。**当前没有自动 fallback profile**：某条分支失败后重跑时用 `--profile` 或 Setting 页换档。
 - **循环/扇出**：图是 DAG，没有 `map` 子图。镜头级批处理内建在节点里：`storyboard` 是一个含 `shots` 数组的结构化产物，`core.image.generate` / `core.video.generate` / `core.audio.tts` / `core.timeline.align` 都按镜吞吐并输出 `shotId → ArtifactRef` 映射，所以画布上仍然是「一个素材节点」而不是每镜一个节点。
 
@@ -223,7 +223,8 @@ def echo(inputs, values, context):
 - `ProviderCapability` 扩 `vision`；`VideoGenerationRequest` 新增 `audio?: "native" | "none"`、`referenceImages?: string[]`（角色参考）与 `frameMode?: "first_last" | "reference"`；`ImageRequest` 已有 `referenceImages`。
 - 所有生成请求返回 `{ outputPath, usage?: { unit, amount, model } }`；`ProviderConfig` 增加 `pricing?: { unit: string; perUnitUsd?: number }` 供账本计价。
 - 出厂配置：**Volcengine 默认视频模型切到 `doubao-seedance-2-0-pro`（`referenceImageRole: reference_image` + `audio: native`）**；保留 1.0 作为备选档；OpenAI/DashScope/本地 say 等沿用。新增 `openai-vision`（复用 openai-compatible text 通道，`capability: vision`）。
-- 新模型目前通过 `aivideo.config.yaml` 的 `providers` 配置 + `@aivideo/providers` 内置 type 装配；插件清单的 `providers` 字段与 `registerProvider(api)` 已预留签名，**服务端尚未接线**。
+- 新模型通过 `aivideo.config.yaml` 的 `providers` 配置 + `@aivideo/providers` 内置 type 装配，也可以由插件提供：`plugin-host` 加载插件时收集清单 `providers` 与 `register(api).registerProvider(spec)`，服务端 `plugin-providers.ts` 在插件加载/安装/卸载/启停/重载后调用 `registerProviderFactory(capability, type, factory)` 同步注册表（先回收上一轮插件注册的 type），按能力分 text / image / video / speech / music / vision。
+- 火山引擎 Seedance 视频 Generation 有远端任务日志：按「模型 + 提示词 + 时长 + 比例 + 音频 + 台词 + 参考图指纹」记 taskId 到 `data/remote-tasks/<key>.json`（`AIVIDEO_REMOTE_TASK_DIR` 可覆盖），进程重启后同镜重跑先续跑旧任务，成功后清理，避免重复下单。
 
 ## 八、服务端（apps/server）
 
@@ -232,8 +233,8 @@ def echo(inputs, values, context):
 - `GET /api/healthz`：健康、版本、插件数、节点数。
 - `GET /api/nodes`：全部节点定义（内置 + 插件），`?q=` 搜索。`GET /api/nodes/:type`。
 - `GET|POST /api/workflows`、`GET|PUT|DELETE /api/workflows/:id`、`POST /api/workflows/validate`、`POST /api/workflows/import`、`GET /api/workflows/:id/export`（内置模板 `PUT` 会被拒，另存走 `POST`）。
-- `POST /api/runs`（`{workflow|workflowId, inputs?, targetNodeIds?, profile?}`）→ 建 run 并入队。
-- `GET /api/runs`、`GET /api/runs/:id`（状态 + 节点执行记录 + 输出）、`GET /api/runs/:id/events`（SSE，`Last-Event-ID` 重放）、`POST /api/runs/:id/cancel`、`POST /api/runs/:id/retry`（失败节点）。
+- `POST /api/runs`（`{workflow|workflowId, inputs?, targetNodeIds?, profile?, guided?}`，`guided: true` 为分步确认）→ 建 run 并入队。
+- `GET /api/runs`、`GET /api/runs/:id`（状态 + 节点执行记录 + 输出 + `pendingReviewNode`）、`GET /api/runs/:id/events`（SSE，`Last-Event-ID` 重放）、`POST /api/runs/:id/cancel`、`POST /api/runs/:id/retry`（失败节点）、`POST /api/runs/:id/confirm`（body `{approved}`，分步确认放行/拒绝）。
 - `GET /api/artifacts/:id`（元数据）、`GET /api/artifacts/:id/content`（Range 流）、`POST /api/uploads`（整段请求体 → CAS artifact，`provenance.kind = user_uploaded`）。
 - `GET /api/plugins`、`POST /api/plugins/install`（body `{source}`）、`POST /api/plugins/:id/reload`、`POST /api/plugins/:id/toggle`（body `{enabled}`）、`DELETE /api/plugins/:id`。
 - `GET /api/providers`（生效 profile、能力、健康、定价）、`POST /api/providers/test`。
@@ -246,15 +247,16 @@ def echo(inputs, values, context):
 - `node_executions(run_id, node_id, node_type, status, cache_key, started_at, finished_at, output_json, error, cost_usd)`
 - `run_events(run_id, seq, at, type, data_json)`（SSE 重放）
 - `artifacts(id, sha256, mime, size, kind, name, meta_json, provenance_json, created_at)`
-- `workflows(id, name, json, builtin, updated_at)`
+- `workflows(id, name, json, builtin, plugin_id, updated_at)`（`plugin_id` 由迁移 v2 加入；插件模板不可被用户覆盖）
 - `plugins(id, name, version, path, kind, enabled, manifest_json, status)`
 - `costs(id, run_id, node_id, provider, model, unit, amount, usd, at)`
 - `settings(key, value)`
 - CAS：`data/cas/<前两位>/<sha256>`，写入原子（临时文件 + rename）。
+- 迁移：`Db.migrate()` 按 `PRAGMA user_version` 顺序执行事务式迁移（v1 基线表，v2 `workflows.plugin_id`）；旧库（`user_version=0`）从 v1 的 `CREATE IF NOT EXISTS` 幂等补上。
 
 ### 8.3 运行队列
 
-持久化队列，并发 `settings.concurrency`（默认 1 个 run，图内并发默认 4）；启动时把 `queued/running` 的 run 重新入队（缓存让已完成节点秒过）；取消 → AbortSignal → 杀子进程组；预算闸门在执行 `remote` 节点前检查 `settings.budgetUsd`（warn/block）。
+持久化队列，并发 `settings.concurrency`（默认 1 个 run，图内并发默认 4）；启动时把 `queued/running/waiting` 的 run 重新入队（缓存让已完成节点秒过）；取消 → AbortSignal → 杀子进程组；分步确认的 run 在节点执行前暂停并置 `waiting`，取消时以「未通过」唤醒等待中的确认；预算闸门在执行 `remote` 节点前检查 `settings.budgetUsd`（warn/block）。
 
 ## 九、前端（apps/web）
 
@@ -262,11 +264,11 @@ def echo(inputs, values, context):
 - 画布：`@xyflow/react`；自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）；连线时同校验器做类型/环检测；左侧节点面板（分类 + 搜索）；右侧检查器（参数、说明、输出预览、provenance）；底部运行面板（节点状态、进度、日志过滤、取消/重试）。
 - **快捷出片**：选中内置模板后，由 `core.input.brief` 节点派生表单（对应旧的 CreateCard）；提交即 `POST /api/runs` 并跳运行页。
 - 运行页：逐节点时间线、缓存命中、成本、产物灯箱/下载、SSE 断线补拉。
-- 暗色设计令牌沿用旧工作台；上传接口（`POST /api/uploads`）已可用，但工作台页面暂无参考图上传控件（`core.input.brief.images` 目前走 JSON 填 ArtifactRef）。
+- 暗色设计令牌沿用旧工作台；`core.input.brief.images` 是参考图上传控件（`POST /api/uploads` → `ArtifactRef` 数组，可逐张移除），画布 toolbar 有「分步确认」开关，运行面板与运行页对等待确认的节点给出放行/拒绝按钮。
 
 ## 十、CLI（apps/cli）
 
-`aivideo serve` · `aivideo run <workflow.json|id>` · `aivideo validate <workflow.json>` · `aivideo node list` · `aivideo plugin list|install|remove` · `aivideo workflow build <dsl.ts>` · `aivideo providers test` · `aivideo init`。旧 `create/generate/render/cleanup` 由 `run` 与模板工作流取代，README 同步重写。
+`aivideo serve` · `aivideo run <workflow.json|id> [--guided]` · `aivideo validate <workflow.json>` · `aivideo node list` · `aivideo plugin list|install|remove` · `aivideo workflow build <dsl.ts>` · `aivideo providers test` · `aivideo init`。`--guided` 在交互式终端里逐节点询问放行/拒绝。旧 `create/generate/render/cleanup` 由 `run` 与模板工作流取代，README 同步重写。
 
 ## 十一、质量 / 合规 / 成本
 

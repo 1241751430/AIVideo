@@ -38,6 +38,11 @@ export interface ExecutorHost {
    * 没有提供时视为自动通过。
    */
   review?: (nodeId: string, def: NodeDefinition) => Promise<boolean>;
+  /**
+   * 为 true 时每个节点执行前都走 `review`（分步确认），不必逐个节点标 `review: true`；
+   * 只在 `review` 已提供时生效。命中缓存的节点不进闸门（缓存节点不产生副作用）。
+   */
+  reviewAll?: boolean;
   /** 每个节点独占工作目录的根。 */
   workRoot: string;
   concurrency?: number;
@@ -239,7 +244,7 @@ export async function executeWorkflow(workflow: Workflow, host: ExecutorHost, op
       }
     }
 
-    if ((def.flags?.review || node.review) && host.review) {
+    if ((def.flags?.review || node.review || host.reviewAll) && host.review) {
       emit({ type: "node.review", runId: options.runId, nodeId: id, nodeType: node.type, title: def.title });
       const approved = await host.review(id, def);
       if (!approved) {

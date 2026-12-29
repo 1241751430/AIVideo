@@ -93,8 +93,8 @@ export class RunService {
   private readonly seqByRun = new Map<string, number>();
   private maxConcurrent: number;
   private readonly graphConcurrency: number;
-  /** 分步确认：runId → 当前等待确认的节点（没有记录表示没有节点在等确认）。 */
-  private readonly pendingReviews = new Map<string, { nodeId: string; decision?: boolean; resolve?: (approved: boolean) => void }>();
+  /** 分步确认：runId → 按到达顺序排队等待确认的节点（空数组/无记录表示没有节点在等确认）。 */
+  private readonly pendingReviews = new Map<string, Array<{ nodeId: string; resolve: (approved: boolean) => void }>>();
 
   /**
    * 功能：构造运行服务：打开配置、准备目录、恢复未完成 run。
@@ -371,25 +371,41 @@ export class RunService {
   }
 
   /**
-   * 功能：分步确认放行/拒绝：把当前等待确认的节点推进到下一状态；返回 true 表示成功唤醒，false 表示当前没有等待中的确认。
+   * 功能：分步确认放行/拒绝：唤醒队首等待确认的节点；返回 true 表示成功唤醒，false 表示当前没有等待中的确认。
+   * 图内并发 >1 时可能有多个节点同时在等确认，按到达顺序逐个处理。
    * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
    */
   confirmRun(runId: string, approved: boolean): boolean {
-    const pending = this.pendingReviews.get(runId);
-    if (!pending?.resolve) {
+    const queue = this.pendingReviews.get(runId);
+    const pending = queue?.shift();
+    if (!queue || !pending) {
       return false;
     }
-    this.pendingReviews.delete(runId);
+    if (queue.length === 0) {
+      this.pendingReviews.delete(runId);
+    }
     pending.resolve(approved);
     return true;
   }
 
   /**
-   * 功能：查询某 run 当前等待确认的节点 id（无则 null）。
+   * 功能：查询某 run 当前（队首）等待确认的节点 id（无则 null）。
    * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
    */
   pendingReviewNode(runId: string): string | null {
-    return this.pendingReviews.get(runId)?.nodeId ?? null;
+    return this.pendingReviews.get(runId)?.[0]?.nodeId ?? null;
+  }
+
+  /**
+   * 功能：以「未通过」唤醒某 run 全部等待确认的节点（取消/关闭时用，避免执行器挂在 await 上）。
+   * @author zhangbaohong  @date 2026-12-29  @see https://github.com/1241751430/AIVideo.git
+   */
+  private rejectPendingReviews(runId: string): void {
+    const queue = this.pendingReviews.get(runId);
+    this.pendingReviews.delete(runId);
+    for (const pending of queue ?? []) {
+      pending.resolve(false);
+    }
   }
 
   /**
@@ -409,8 +425,8 @@ export class RunService {
     }
     const active = this.active.get(runId);
     if (active) {
-      // 若正在等人工确认，先以「未通过」唤醒，让执行器走取消分支而不是挂在 await 上。
-      this.confirmRun(runId, false);
+      // 若正在等人工确认，先全部以「未通过」唤醒，让执行器走取消分支而不是挂在 await 上。
+      this.rejectPendingReviews(runId);
       active.controller.abort();
       return true;
     }
@@ -583,13 +599,20 @@ export class RunService {
           review: targetMeta.guided
             ? (nodeId: string, def: NodeDefinition) =>
                 new Promise<boolean>((resolveReview) => {
-                  // 等待确认：状态标 waiting（前端看到 node.review 事件弹确认条）；取消时由 cancelRun 以 false 唤醒。
-                  this.pendingReviews.set(runId, { nodeId, resolve: resolveReview });
+                  // 等待确认：按到达顺序排队（图内并发时可能多个节点同时等确认）；
+                  // 状态标 waiting（前端看到 node.review 事件弹确认条）；取消/关闭时由 rejectPendingReviews 唤醒。
+                  const queue = this.pendingReviews.get(runId) ?? [];
+                  queue.push({ nodeId, resolve: resolveReview });
+                  this.pendingReviews.set(runId, queue);
                   this.deps.db.run("UPDATE runs SET status = 'waiting' WHERE id = ?", runId);
                 }).finally(() => {
-                  this.deps.db.run("UPDATE runs SET status = 'running' WHERE id = ? AND status = 'waiting'", runId);
+                  // 队列清空才回到 running：其他节点可能还在等确认。
+                  if (!this.pendingReviews.has(runId)) {
+                    this.deps.db.run("UPDATE runs SET status = 'running' WHERE id = ? AND status = 'waiting'", runId);
+                  }
                 })
             : undefined,
+          reviewAll: targetMeta.guided === true,
           workRoot: this.deps.workRoot,
           concurrency: this.graphConcurrency,
           getEnv: (name) => process.env[name],
@@ -623,7 +646,7 @@ export class RunService {
       status = signal.aborted ? "cancelled" : "failed";
       error = thrown instanceof Error ? thrown.message : String(thrown);
     }
-    this.pendingReviews.delete(runId);
+    this.rejectPendingReviews(runId);
     this.deps.db.run(
       "UPDATE runs SET status = ?, finished_at = ?, error = ? WHERE id = ?",
       status,
@@ -659,7 +682,9 @@ export class RunService {
    * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
    */
   async shutdown(timeoutMs = 10_000): Promise<void> {
-    for (const active of this.active.values()) {
+    for (const [runId, active] of this.active) {
+      // 正在等人工确认的 run 先全部唤醒（拒绝），否则 abort 后仍挂在 review 的 await 上。
+      this.rejectPendingReviews(runId);
       active.controller.abort();
     }
     const deadline = Date.now() + timeoutMs;

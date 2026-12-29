@@ -9,6 +9,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateWorkflow, normalizeWorkflow, type Workflow } from "@aivideo/graph";
 import { appConfig, invalidateConfigCache } from "@aivideo/plugins-core";
@@ -85,8 +86,8 @@ function printHelp(): void {
 
 用法：
   aivideo serve [--port 8787]                     启动平台服务（工作台 + API）
-  aivideo run <workflow.json|id> [--input n1.theme=...] [--profile p] [--timeout 秒]
-                                                  以无头方式跑一个工作流并等待完成
+  aivideo run <workflow.json|id> [--input n1.theme=...] [--profile p] [--guided] [--timeout 秒]
+                                                  以无头方式跑一个工作流并等待完成（--guided 分步确认：每个节点执行前询问是否放行）
   aivideo validate <workflow.json>                校验工作流（节点类型/端口/类型/环路）
   aivideo node list [--q 关键字]                  列出全部节点（内置 + 插件）
   aivideo plugin list                             列出已加载插件
@@ -277,14 +278,21 @@ async function main(): Promise<void> {
         }
         inputs[nodeId] = { ...(inputs[nodeId] ?? {}), [field]: parseScalar(rawValue) };
       }
+      const guided = flags.guided === true;
+      if (guided && !process.stdin.isTTY) {
+        throw new Error("--guided 需要交互式终端（分步确认要在每个节点执行前人工放行）");
+      }
       const row = runtime.runs.createRun({
         workflow,
         ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
-        ...(typeof flags.profile === "string" ? { profile: flags.profile } : {})
+        ...(typeof flags.profile === "string" ? { profile: flags.profile } : {}),
+        ...(guided ? { guided: true } : {})
       });
       console.log(`运行已创建：${row.id}`);
       const timeoutMs = (Number(flags.timeout) || 1800) * 1000;
-      const status = await waitForRun(runtime, row.id, timeoutMs);
+      const status = guided
+        ? await waitForRunGuided(runtime, row.id, timeoutMs)
+        : await waitForRun(runtime, row.id, timeoutMs);
       console.log(`运行结束：${status}`);
       const detail = runtime.runs.getRunDetail(row.id) as {
         executions?: Array<{ nodeId: string; nodeType: string; status: string; error?: string; output?: Record<string, unknown> }>;
@@ -365,6 +373,39 @@ async function waitForRun(runtime: Runtime, runId: string, timeoutMs: number): P
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
   }
   return "timeout";
+}
+
+/**
+ * 功能：分步确认模式下的等待：轮询 run 状态，遇到 waiting（有节点等待人工确认）时在终端询问放行/拒绝并调用 confirmRun，直到终态或超时。
+ * @author zhangbaohong  @date 2026-12-29  @see https://github.com/1241751430/AIVideo.git
+ */
+async function waitForRunGuided(runtime: Runtime, runId: string, timeoutMs: number): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    while (Date.now() < deadline) {
+      const row = runtime.runs.getRunRow(runId);
+      if (!row) {
+        throw new Error(`运行记录消失：${runId}`);
+      }
+      if (["done", "failed", "cancelled"].includes(row.status)) {
+        return row.status;
+      }
+      if (row.status === "waiting") {
+        const nodeId = runtime.runs.pendingReviewNode(runId);
+        if (nodeId) {
+          const answer = (await rl.question(`节点 ${nodeId} 等待确认，放行？[Y/n] `)).trim().toLowerCase();
+          const approved = answer === "" || answer === "y" || answer === "yes";
+          const ok = runtime.runs.confirmRun(runId, approved);
+          console.log(ok ? (approved ? `已放行：${nodeId}` : `已拒绝：${nodeId}`) : `确认失败：${nodeId} 已不在等待状态`);
+        }
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+    }
+    return "timeout";
+  } finally {
+    rl.close();
+  }
 }
 
 void main().catch((error: Error) => {

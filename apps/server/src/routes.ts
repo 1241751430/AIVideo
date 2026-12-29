@@ -156,6 +156,11 @@ export function apiRoutes(deps: ApiDeps): Hono {
     const ok = runs.cancelRun(c.req.param("id"));
     return ok ? c.json({ ok: true }) : c.json({ error: "run not running or not queued" }, 409);
   });
+  api.post("/runs/:id/confirm", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { approved?: boolean } | null;
+    const ok = runs.confirmRun(c.req.param("id"), body?.approved !== false);
+    return ok ? c.json({ ok: true }) : c.json({ error: "no pending review" }, 409);
+  });
   api.post("/runs/:id/retry", (c) => {
     const ok = runs.retryRun(c.req.param("id"));
     return ok ? c.json({ ok: true }) : c.json({ error: "run not found or already running" }, 409);

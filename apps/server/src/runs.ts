@@ -70,6 +70,8 @@ export interface CreateRunInput {
   inputs?: Record<string, Record<string, unknown>>;
   profile?: string;
   targetNodeIds?: string[];
+  /** 分步确认模式：每个节点执行前暂停，等待 POST /api/runs/:id/confirm 放行。 */
+  guided?: boolean;
 }
 
 /** 事件订阅回调。 */
@@ -91,6 +93,8 @@ export class RunService {
   private readonly seqByRun = new Map<string, number>();
   private maxConcurrent: number;
   private readonly graphConcurrency: number;
+  /** 分步确认：runId → 当前等待确认的节点（没有记录表示没有节点在等确认）。 */
+  private readonly pendingReviews = new Map<string, { nodeId: string; decision?: boolean; resolve?: (approved: boolean) => void }>();
 
   /**
    * 功能：构造运行服务：打开配置、准备目录、恢复未完成 run。
@@ -171,6 +175,10 @@ export class RunService {
     }
     const id = randomUUID();
     const now = new Date().toISOString();
+    const targetMeta = {
+      ...(input.targetNodeIds ? { targetNodeIds: input.targetNodeIds } : {}),
+      ...(input.guided ? { guided: true } : {})
+    };
     this.deps.db.run(
       "INSERT INTO runs (id, workflow_id, workflow_json, inputs_json, profile, target_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       id,
@@ -178,7 +186,7 @@ export class RunService {
       JSON.stringify(workflow),
       input.inputs ? JSON.stringify(input.inputs) : null,
       input.profile ?? null,
-      input.targetNodeIds ? JSON.stringify(input.targetNodeIds) : null,
+      Object.keys(targetMeta).length > 0 ? JSON.stringify(targetMeta) : null,
       "queued",
       now
     );
@@ -230,7 +238,8 @@ export class RunService {
         costUsd: exec.cost_usd,
         output: exec.output_json ? JSON.parse(exec.output_json) : null
       })),
-      queuePosition: this.queue.indexOf(id) >= 0 ? this.queue.indexOf(id) + 1 : undefined
+      queuePosition: this.queue.indexOf(id) >= 0 ? this.queue.indexOf(id) + 1 : undefined,
+      pendingReviewNode: this.pendingReviewNode(id)
     };
   }
 
@@ -362,6 +371,28 @@ export class RunService {
   }
 
   /**
+   * 功能：分步确认放行/拒绝：把当前等待确认的节点推进到下一状态；返回 true 表示成功唤醒，false 表示当前没有等待中的确认。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  confirmRun(runId: string, approved: boolean): boolean {
+    const pending = this.pendingReviews.get(runId);
+    if (!pending?.resolve) {
+      return false;
+    }
+    this.pendingReviews.delete(runId);
+    pending.resolve(approved);
+    return true;
+  }
+
+  /**
+   * 功能：查询某 run 当前等待确认的节点 id（无则 null）。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  pendingReviewNode(runId: string): string | null {
+    return this.pendingReviews.get(runId)?.nodeId ?? null;
+  }
+
+  /**
    * 功能：取消 run：在排队则移出队列，在跑则触发 AbortSignal；状态落为 cancelled。
    * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
    */
@@ -378,6 +409,8 @@ export class RunService {
     }
     const active = this.active.get(runId);
     if (active) {
+      // 若正在等人工确认，先以「未通过」唤醒，让执行器走取消分支而不是挂在 await 上。
+      this.confirmRun(runId, false);
       active.controller.abort();
       return true;
     }
@@ -413,7 +446,9 @@ export class RunService {
       return;
     }
     const workflow = JSON.parse(row.workflow_json) as Workflow;
-    const targetMeta = row.target_json ? (JSON.parse(row.target_json) as { targetNodeIds?: string[]; forceNodeIds?: string[] }) : {};
+    const targetMeta = row.target_json
+      ? (JSON.parse(row.target_json) as { targetNodeIds?: string[]; forceNodeIds?: string[]; guided?: boolean })
+      : {};
     this.deps.db.run("UPDATE runs SET status = 'running', error = NULL, finished_at = NULL WHERE id = ?", runId);
     this.deps.db.run("DELETE FROM node_executions WHERE run_id = ?", runId);
     this.deps.db.run("DELETE FROM costs WHERE run_id = ?", runId);
@@ -545,6 +580,16 @@ export class RunService {
           cache,
           environment: profileEnvironment(row.profile ?? undefined),
           beforeRemote,
+          review: targetMeta.guided
+            ? (nodeId: string, def: NodeDefinition) =>
+                new Promise<boolean>((resolveReview) => {
+                  // 等待确认：状态标 waiting（前端看到 node.review 事件弹确认条）；取消时由 cancelRun 以 false 唤醒。
+                  this.pendingReviews.set(runId, { nodeId, resolve: resolveReview });
+                  this.deps.db.run("UPDATE runs SET status = 'waiting' WHERE id = ?", runId);
+                }).finally(() => {
+                  this.deps.db.run("UPDATE runs SET status = 'running' WHERE id = ? AND status = 'waiting'", runId);
+                })
+            : undefined,
           workRoot: this.deps.workRoot,
           concurrency: this.graphConcurrency,
           getEnv: (name) => process.env[name],
@@ -578,6 +623,7 @@ export class RunService {
       status = signal.aborted ? "cancelled" : "failed";
       error = thrown instanceof Error ? thrown.message : String(thrown);
     }
+    this.pendingReviews.delete(runId);
     this.deps.db.run(
       "UPDATE runs SET status = ?, finished_at = ?, error = ? WHERE id = ?",
       status,
@@ -598,7 +644,7 @@ export class RunService {
    * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
    */
   recover(): void {
-    const rows = this.deps.db.all<{ id: string }>("SELECT id FROM runs WHERE status IN ('queued', 'running') ORDER BY created_at");
+    const rows = this.deps.db.all<{ id: string }>("SELECT id FROM runs WHERE status IN ('queued', 'running', 'waiting') ORDER BY created_at");
     for (const row of rows) {
       if (!this.queue.includes(row.id) && !this.active.has(row.id)) {
         this.deps.db.run("UPDATE runs SET status = 'queued' WHERE id = ?", row.id);

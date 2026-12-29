@@ -50,6 +50,9 @@ importers:
       '@aivideo/graph':
         specifier: workspace:*
         version: link:../../packages/graph
+      '@aivideo/node-sdk':
+        specifier: workspace:*
+        version: link:../../packages/node-sdk
       '@aivideo/plugin-host':
         specifier: workspace:*
         version: link:../../packages/plugin-host

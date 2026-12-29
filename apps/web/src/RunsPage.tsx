@@ -95,6 +95,10 @@ export default function RunsPage({ selectedRunId, onSelect, nodes }: RunsProps) 
           push(`失败：${event.error ?? ""}`, "err", event.nodeId);
           loadDetail(selectedRunId);
           break;
+        case "node.review":
+          push(`等待人工确认：${event.title ?? event.nodeType ?? ""}`, "dim", event.nodeId);
+          loadDetail(selectedRunId);
+          break;
         case "node.skipped":
           push(`跳过：${event.reason ?? ""}`, "dim", event.nodeId);
           break;
@@ -160,6 +164,19 @@ export default function RunsPage({ selectedRunId, onSelect, nodes }: RunsProps) 
     try {
       await api.cancelRun(detail.id);
       toast("已请求取消", "ok");
+    } catch (error) {
+      toast((error as Error).message, "err");
+    }
+  };
+
+  const confirm = async (approved: boolean): Promise<void> => {
+    if (!detail) {
+      return;
+    }
+    try {
+      await api.confirmRun(detail.id, approved);
+      toast(approved ? "已放行" : "已拒绝", "ok");
+      loadDetail(detail.id);
     } catch (error) {
       toast((error as Error).message, "err");
     }
@@ -255,7 +272,18 @@ export default function RunsPage({ selectedRunId, onSelect, nodes }: RunsProps) 
                   <span className="mono dim">{detail.id}</span>
                   <div className="spacer" />
                   {detail.costUsd > 0 && <span className="badge warn">成本 ${detail.costUsd.toFixed(4)}</span>}
-                  {(detail.status === "running" || detail.status === "queued") && (
+                  {detail.status === "waiting" && detail.pendingReviewNode && (
+                    <>
+                      <span className="badge warn">等待确认：{detail.pendingReviewNode}</span>
+                      <button className="btn sm primary" onClick={() => void confirm(true)}>
+                        放行
+                      </button>
+                      <button className="btn sm danger" onClick={() => void confirm(false)}>
+                        拒绝
+                      </button>
+                    </>
+                  )}
+                  {(detail.status === "running" || detail.status === "queued" || detail.status === "waiting") && (
                     <button className="btn sm danger" onClick={() => void cancel()}>
                       取消
                     </button>

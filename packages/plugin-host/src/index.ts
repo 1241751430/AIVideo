@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { NodeDefinition, NodeExecutor } from "@aivideo/graph";
-import type { NodeModule, PluginExport } from "@aivideo/node-sdk";
+import type { NodeModule, PluginExport, ProviderSpec } from "@aivideo/node-sdk";
 import { discoverPlugins, readPluginManifest, satisfiesEngine, type DiscoveredPlugin, type PluginManifest } from "./manifest.js";
 import { PythonBridge } from "./python-bridge.js";
 
@@ -29,6 +29,8 @@ export interface LoadedPlugin {
   status: "loaded" | "incompatible" | "error";
   error?: string;
   nodes: NodeDefinition[];
+  /** 插件声明的模型 Provider（清单 providers + register(api).registerProvider 的并集）。 */
+  providers: ProviderSpec[];
 }
 
 export interface PluginHostOptions {
@@ -53,6 +55,8 @@ export class PluginHost {
   private readonly pythonSdkRoot: string;
   private readonly venvsRoot: string;
   private readonly disabled: Set<string>;
+  /** 每次加载/安装/卸载/重载后触发的回调（服务端据此同步插件声明的 Provider）。 */
+  onChange?: () => void | Promise<void>;
 
   /**
    * 功能：构造宿主并记录目录约定。
@@ -74,7 +78,23 @@ export class PluginHost {
     for (const item of discovered) {
       await this.loadOne(item);
     }
+    await this.notifyChange();
     return this.plugins;
+  }
+
+  /**
+   * 功能：通知宿主外部监听者（如服务端同步插件的 Provider 注册），并吞掉回调异常以免影响插件操作本身。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  private async notifyChange(): Promise<void> {
+    if (!this.onChange) {
+      return;
+    }
+    try {
+      await this.onChange();
+    } catch (error) {
+      console.warn(`[plugin-host] onChange 回调失败：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**
@@ -89,7 +109,8 @@ export class PluginHost {
       kind: item.kind,
       enabled,
       status: "loaded",
-      nodes: []
+      nodes: [],
+      providers: [...(item.manifest.providers ?? [])]
     };
     if (!enabled) {
       this.plugins.push(entry);
@@ -116,7 +137,9 @@ export class PluginHost {
             registerNode: (nodeModule: NodeModule) => {
               modules.push(nodeModule);
             },
-            registerProvider: () => undefined
+            registerProvider: (spec: ProviderSpec) => {
+              entry.providers.push(spec);
+            }
           };
           await exported.register(api);
         }
@@ -186,12 +209,14 @@ export class PluginHost {
           await ensureVenv(target, join(this.venvsRoot, manifest.id), manifest.id);
         }
         await this.reload(manifest.id);
+        await this.notifyChange();
         return { ok: true, pluginId: manifest.id };
       }
       // npm 包：安装到 pluginsRoot 下的 node_modules（ignore-scripts 防安装期执行代码）。
       writeFileSync(join(this.pluginsRoot, "package.json"), JSON.stringify({ name: "aivideo-plugins", private: true }, null, 2));
       await execFileAsync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", this.pluginsRoot, source], { timeout: 180_000 });
       await this.loadAll();
+      await this.notifyChange();
       const found = this.plugins.find((plugin) => plugin.dir.includes("node_modules") && plugin.status === "loaded");
       return { ok: true, pluginId: found?.manifest.id };
     } catch (error) {
@@ -222,6 +247,7 @@ export class PluginHost {
       this.executors.delete(node.type);
     }
     this.disabled.delete(pluginId);
+    await this.notifyChange();
     return true;
   }
 
@@ -259,6 +285,7 @@ export class PluginHost {
     if (discovered) {
       await this.loadOne(discovered);
     }
+    await this.notifyChange();
   }
 
   /**

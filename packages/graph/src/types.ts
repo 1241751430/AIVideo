@@ -167,6 +167,8 @@ export interface WorkflowNode {
   position?: { x: number; y: number };
   /** 画布折叠/禁用：禁用节点不执行，其输出视为未定义。 */
   disabled?: boolean;
+  /** 运行前等待人工确认（分步确认模式）；节点定义里的 flags.review 也可强制开启。 */
+  review?: boolean;
 }
 
 export interface WorkflowEdge {
@@ -211,6 +213,7 @@ export type RunEvent =
   | { type: "node.finished"; runId: string; nodeId: string; cached: boolean; output: NodeOutputValues }
   | { type: "node.failed"; runId: string; nodeId: string; error: string }
   | { type: "node.skipped"; runId: string; nodeId: string; reason: string }
+  | { type: "node.review"; runId: string; nodeId: string; nodeType: string; title: string }
   | { type: "run.finished"; runId: string; outputs: Record<string, NodeOutputValues> }
   | { type: "run.failed"; runId: string; error: string }
   | { type: "run.cancelled"; runId: string };

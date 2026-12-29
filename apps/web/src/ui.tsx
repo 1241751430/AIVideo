@@ -5,7 +5,7 @@
  * @description 工作台共享 UI 小件：toast 上下文、状态徽标配色、产物预览（图片/视频/音频/JSON/文本）与参数控件渲染。
  * @see https://github.com/1241751430/AIVideo.git
  */
-import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type ArtifactRef, type PortSpec } from "./api";
 
 /** 端口类型 → 颜色（与节点头/端口点共用，一眼看出类型）。 */
@@ -52,6 +52,7 @@ export function statusBadge(status: string): string {
     case "loaded":
       return "badge ok";
     case "cached":
+    case "waiting":
       return "badge info";
     case "running":
       return "badge info";
@@ -193,6 +194,9 @@ export function WidgetInput({
       />
     );
   }
+  if (widget.kind === "json" && spec.name === "images") {
+    return <ReferenceImagesInput value={value} onChange={onChange} />;
+  }
   if (widget.kind === "textarea" || widget.kind === "json") {
     const display = value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value, null, 2);
     return (
@@ -225,6 +229,59 @@ export function WidgetInput({
       onChange={(event) => onChange(event.target.value === "" ? undefined : event.target.value)}
       disabled={disabled}
     />
+  );
+}
+
+/**
+ * 功能：参考图上传控件：把选中的图片上传到 /api/uploads 并追加为 ArtifactRef 数组（可逐张移除），供 core.input.brief.images 使用。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function ReferenceImagesInput({ value, onChange }: { value: unknown; onChange: (next: unknown) => void }) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const refs = Array.isArray(value) ? (value.filter((item) => item && typeof item === "object" && typeof (item as ArtifactRef).id === "string") as ArtifactRef[]) : [];
+
+  const upload = async (files: FileList | null): Promise<void> => {
+    if (!files || files.length === 0) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const added: ArtifactRef[] = [];
+      for (const file of Array.from(files)) {
+        added.push(await api.upload(file));
+      }
+      onChange([...refs, ...added]);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
+      if (inputRef.current) {
+        inputRef.current.value = "";
+      }
+    }
+  };
+
+  return (
+    <div className="ref-images">
+      <div className="row wrap" style={{ gap: 6 }}>
+        {refs.map((ref, index) => (
+          <div key={`${ref.id}-${index}`} className="ref-thumb" title={ref.name ?? ref.id.slice(0, 10)}>
+            <img src={api.artifactUrl(ref.id)} alt={ref.name ?? ""} />
+            <button type="button" className="ref-remove" onClick={() => onChange(refs.filter((_, i) => i !== index))} title="移除">
+              ×
+            </button>
+          </div>
+        ))}
+        <button type="button" className="btn sm" disabled={busy} onClick={() => inputRef.current?.click()}>
+          {busy ? "上传中…" : refs.length > 0 ? "继续添加参考图" : "添加参考图"}
+        </button>
+        <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => void upload(event.target.files)} />
+      </div>
+      {error && <div className="error-line">{error}</div>}
+    </div>
   );
 }
 

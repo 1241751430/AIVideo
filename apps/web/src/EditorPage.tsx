@@ -125,6 +125,8 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
   const [quickValues, setQuickValues] = useState<Record<string, Record<string, unknown>>>({});
   const [runId, setRunId] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<string>("idle");
+  const [guided, setGuided] = useState(false);
+  const [pendingReview, setPendingReview] = useState<{ nodeId: string; title?: string } | null>(null);
   const [logs, setLogs] = useState<RunLogLine[]>([]);
   const [nodeStates, setNodeStates] = useState<Record<string, { status: string; cached?: boolean; error?: string; output?: Record<string, unknown> }>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -154,6 +156,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     setDiagnostics([]);
     setRunId(null);
     setRunStatus("idle");
+    setPendingReview(null);
     setLogs([]);
     setNodeStates({});
     setDirty(false);
@@ -459,12 +462,14 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     }
     setLogs([]);
     setNodeStates({});
+    setPendingReview(null);
     unsubscribeRef.current?.();
     try {
       const result = await api.createRun({
         workflow,
         inputs: showQuick ? quickValues : undefined,
-        ...(targetNodeIds && targetNodeIds.length > 0 ? { targetNodeIds } : {})
+        ...(targetNodeIds && targetNodeIds.length > 0 ? { targetNodeIds } : {}),
+        ...(guided ? { guided: true } : {})
       });
       const id = result.run.id;
       setRunId(id);
@@ -475,6 +480,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
           .run(id)
           .then((detail) => {
             setRunStatus(detail.status);
+            setPendingReview(detail.pendingReviewNode ? { nodeId: detail.pendingReviewNode } : null);
             const next: typeof nodeStates = {};
             for (const exec of detail.executions) {
               next[exec.nodeId] = {
@@ -490,7 +496,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
       };
       refresh();
       unsubscribeRef.current = subscribeRunEvents(id, (event: RunEvent) => {
-        handleRunEvent(event, setLogs, setNodeStates, setRunStatus, refresh);
+        handleRunEvent(event, setLogs, setNodeStates, setRunStatus, setPendingReview, refresh);
       });
     } catch (error) {
       toast(`提交失败：${(error as Error).message}`, "err");
@@ -503,11 +509,28 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     }
     try {
       await api.cancelRun(runId);
+      setPendingReview(null);
       toast("已请求取消", "ok");
     } catch (error) {
       toast(`取消失败：${(error as Error).message}`, "err");
     }
   }, [runId, toast]);
+
+  const confirmReview = useCallback(
+    async (approved: boolean) => {
+      if (!runId) {
+        return;
+      }
+      try {
+        await api.confirmRun(runId, approved);
+        setPendingReview(null);
+        toast(approved ? "已放行，继续执行" : "已拒绝该节点", "ok");
+      } catch (error) {
+        toast(`确认失败：${(error as Error).message}`, "err");
+      }
+    },
+    [runId, toast]
+  );
 
   const selectedNode = useMemo(() => workflow?.nodes.find((node) => node.id === selectedNodeId) ?? null, [workflow, selectedNodeId]);
   const selectedDef = selectedNode ? defMap.get(selectedNode.type) : undefined;
@@ -635,7 +658,14 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
             <Upload size={13} /> 导入
             <input type="file" accept=".json" hidden onChange={handleImport} />
           </label>
-          {runStatus === "running" || runStatus === "queued" ? (
+          <button
+            className={`btn sm${guided ? " primary" : ""}`}
+            onClick={() => setGuided((value) => !value)}
+            title="分步确认：每个节点执行前暂停，等你在运行面板里放行或拒绝"
+          >
+            {guided ? "分步确认：开" : "分步确认：关"}
+          </button>
+          {runStatus === "running" || runStatus === "queued" || runStatus === "waiting" ? (
             <button className="btn sm danger" onClick={() => void cancelRun()}>
               <Square size={12} /> 取消
             </button>
@@ -663,7 +693,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
             </div>
             <div className="quick-form">
               {briefDef.inputs
-                .filter((input) => input.widget && input.name !== "images")
+                .filter((input) => input.widget)
                 .map((input) => (
                   <div className="field" key={input.name} style={{ marginBottom: 0 }}>
                     <label>{input.name}</label>
@@ -740,6 +770,17 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
               <span className="dim">尚未运行</span>
             )}
             <div className="spacer" />
+            {pendingReview && (
+              <span className="row" style={{ gap: 6 }}>
+                <span className="badge warn">等待确认：{pendingReview.nodeId}</span>
+                <button className="btn sm primary" onClick={() => void confirmReview(true)}>
+                  放行
+                </button>
+                <button className="btn sm danger" onClick={() => void confirmReview(false)}>
+                  拒绝
+                </button>
+              </span>
+            )}
             {runId && (
               <button className="btn ghost sm" onClick={() => onOpenRun(runId)}>
                 详情
@@ -890,6 +931,7 @@ function handleRunEvent(
   setLogs: React.Dispatch<React.SetStateAction<RunLogLine[]>>,
   setNodeStates: React.Dispatch<React.SetStateAction<Record<string, { status: string; cached?: boolean; error?: string; output?: Record<string, unknown> }>>>,
   setRunStatus: React.Dispatch<React.SetStateAction<string>>,
+  setPendingReview: React.Dispatch<React.SetStateAction<{ nodeId: string; title?: string } | null>>,
   refresh: () => void
 ): void {
   const push = (line: RunLogLine): void => {
@@ -900,10 +942,19 @@ function handleRunEvent(
       push({ text: "运行开始", kind: "dim" });
       setRunStatus("running");
       break;
+    case "node.review":
+      if (event.nodeId) {
+        setNodeStates((prev) => ({ ...prev, [event.nodeId!]: { ...(prev[event.nodeId!] ?? {}), status: "waiting" } }));
+      }
+      setPendingReview({ nodeId: event.nodeId ?? "", ...(event.title ? { title: event.title } : {}) });
+      setRunStatus("waiting");
+      push({ nodeId: event.nodeId, text: `等待人工确认：${event.title ?? event.nodeType ?? ""}`, kind: "dim" });
+      break;
     case "node.started":
       if (event.nodeId) {
         setNodeStates((prev) => ({ ...prev, [event.nodeId!]: { ...(prev[event.nodeId!] ?? {}), status: "running" } }));
       }
+      setPendingReview(null);
       push({ nodeId: event.nodeId, text: "开始执行", kind: "dim" });
       break;
     case "node.progress":

@@ -13,6 +13,7 @@ import { CasStore } from "./artifacts.js";
 import { Db } from "./db.js";
 import { NodeRegistry } from "./registry.js";
 import { RunService, runWorkRoot } from "./runs.js";
+import { syncPluginProviders } from "./plugin-providers.js";
 import { WorkflowStore } from "./workflows.js";
 
 export interface Runtime {
@@ -72,9 +73,17 @@ export async function createRuntime(cwd: string = process.cwd()): Promise<Runtim
     }
   }
   const plugins = new PluginHost({ cwd, disabled });
-  await plugins.loadAll();
-  const registry = new NodeRegistry(plugins);
+  // 插件声明的 Provider：加载后同步进 @aivideo/providers 注册表；安装/卸载/启停/重载都会经 onChange 重新同步。
+  const registeredProviders = new Map<string, { capability: "text" | "image" | "video" | "speech" | "music" | "vision"; type: string; pluginId: string }>();
   const workflows = new WorkflowStore(db, cwd);
+  plugins.onChange = async () => {
+    await syncPluginProviders(plugins, registeredProviders);
+    // 插件自带的工作流模板随插件启停一起同步（卸载/禁用后模板随之消失）。
+    workflows.syncPluginWorkflows(plugins.list());
+  };
+  await plugins.loadAll();
+  workflows.syncPluginWorkflows(plugins.list());
+  const registry = new NodeRegistry(plugins);
   const runs = new RunService({ cwd, db, cas, registry, workRoot: runWorkRoot(cwd) });
   return {
     cwd,

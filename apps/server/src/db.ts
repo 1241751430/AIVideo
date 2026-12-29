@@ -22,7 +22,36 @@ export class Db {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
     this.raw.exec("PRAGMA journal_mode = WAL;");
-    this.raw.exec(SCHEMA);
+    this.raw.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  /**
+   * 功能：按 PRAGMA user_version 顺序执行未应用的迁移（每步一个事务）；旧库（user_version=0 但表已存在）按第 1 步幂等补记即可。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  private migrate(): void {
+    const current = Number((this.raw.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined)?.user_version ?? 0);
+    for (let index = current; index < MIGRATIONS.length; index += 1) {
+      const step = MIGRATIONS[index]!;
+      this.raw.exec("BEGIN");
+      try {
+        this.raw.exec(step.sql);
+        this.raw.exec(`PRAGMA user_version = ${index + 1}`);
+        this.raw.exec("COMMIT");
+      } catch (error) {
+        this.raw.exec("ROLLBACK");
+        throw new Error(`数据库迁移到 v${index + 1} 失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  /**
+   * 功能：当前数据库 schema 版本（PRAGMA user_version）。
+   * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+   */
+  schemaVersion(): number {
+    return Number((this.raw.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined)?.user_version ?? 0);
   }
 
   /**
@@ -166,3 +195,21 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 `;
+
+/**
+ * 迁移列表：下标即版本号（1 起）。只增不改——已发布的步骤一旦有库在执行过就不能再动。
+ * v1 是平台初版全部表（CREATE IF NOT EXISTS，对旧库幂等）；v2 给 workflows 加 plugin_id 纵列（插件自带工作流）。
+ */
+const MIGRATIONS: Array<{ name: string; sql: string }> = [
+  {
+    name: "baseline",
+    sql: SCHEMA
+  },
+  {
+    name: "workflows.plugin_id",
+    sql: `
+ALTER TABLE workflows ADD COLUMN plugin_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_workflows_plugin ON workflows(plugin_id);
+`
+  }
+];

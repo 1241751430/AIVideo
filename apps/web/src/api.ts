@@ -143,6 +143,7 @@ export interface RunDetail {
   costs: Array<Record<string, unknown>>;
   executions: NodeExecution[];
   queuePosition?: number;
+  pendingReviewNode?: string | null;
 }
 
 export interface PluginInfo {
@@ -190,6 +191,7 @@ export interface RunEvent {
   output?: Record<string, unknown>;
   error?: string;
   reason?: string;
+  title?: string;
   outputs?: Record<string, Record<string, unknown>>;
 }
 
@@ -237,9 +239,11 @@ export const api = {
   importWorkflow: (workflow: unknown) => request<{ workflow: Workflow; workflows: WorkflowListItem[] }>("/api/workflows/import", { method: "POST", body: JSON.stringify(workflow) }),
   runs: (limit = 100) => request<{ runs: RunListItem[] }>(`/api/runs?limit=${limit}`),
   run: (id: string) => request<RunDetail>(`/api/runs/${encodeURIComponent(id)}`),
-  createRun: (body: { workflow?: Workflow; workflowId?: string; inputs?: Record<string, Record<string, unknown>>; profile?: string; targetNodeIds?: string[] }) =>
+  createRun: (body: { workflow?: Workflow; workflowId?: string; inputs?: Record<string, Record<string, unknown>>; profile?: string; targetNodeIds?: string[]; guided?: boolean }) =>
     request<{ run: { id: string; status: string } }>("/api/runs", { method: "POST", body: JSON.stringify(body) }),
   cancelRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  confirmRun: (id: string, approved: boolean) =>
+    request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/confirm`, { method: "POST", body: JSON.stringify({ approved }) }),
   retryRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   deleteRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
   plugins: () => request<{ plugins: PluginInfo[] }>("/api/plugins"),

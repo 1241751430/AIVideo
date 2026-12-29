@@ -93,6 +93,10 @@ class _Context:
     """
 
     def __init__(self, raw: dict[str, Any], request_id: str) -> None:
+        """
+        功能：从宿主发来的 context 对象初始化运行 id、节点 id、工作目录、取消标记与环境变量表。
+        @author zhangbaohong  @date 2026-12-29  @see https://github.com/1241751430/AIVideo.git
+        """
         self.run_id = raw.get("runId", "")
         self.node_id = raw.get("nodeId", "")
         self.work_dir = raw.get("workDir", ".")

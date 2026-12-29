@@ -239,9 +239,11 @@ export async function executeWorkflow(workflow: Workflow, host: ExecutorHost, op
       }
     }
 
-    if (def.flags?.review && host.review) {
+    if ((def.flags?.review || node.review) && host.review) {
+      emit({ type: "node.review", runId: options.runId, nodeId: id, nodeType: node.type, title: def.title });
       const approved = await host.review(id, def);
       if (!approved) {
+        emit({ type: "node.skipped", runId: options.runId, nodeId: id, reason: "人工确认未通过" });
         settle(id, { nodeId: id, nodeType: node.type, status: "skipped", error: "人工确认未通过" });
         return;
       }

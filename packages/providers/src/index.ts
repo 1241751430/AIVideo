@@ -5,7 +5,8 @@
  * @description AI 视频生成各类模型提供者（文案/图片/视频/语音/音乐）的实现与注册装配入口
  * @see https://github.com/1241751430/AIVideo.git
  */
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, extname, join, basename } from "node:path";
 import {
   AppConfig,
@@ -89,6 +90,89 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = RETRY_ATTEMPTS, bas
     }
   }
   throw lastError;
+}
+
+/** 远端任务日志：每个「模型 + 请求内容」记一个 task id，文件落 data/remote-tasks/<key>.json。 */
+interface RemoteTaskJournal {
+  taskId: string;
+  createdAt: string;
+}
+
+/**
+ * 功能：按「模型 + 提示词 + 时长 + 比例 + 参考图指纹」算任务指纹，作为日志文件名（同镜重跑复用同一任务）。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function remoteTaskKey(request: VideoGenerationRequest): string {
+  const images = [...(request.firstFramePath ? [request.firstFramePath] : []), ...(request.lastFramePath ? [request.lastFramePath] : []), ...(request.referenceImagePaths ?? [])];
+  const payload = JSON.stringify({
+    prompt: request.prompt,
+    durationSeconds: Math.max(2, Math.min(12, Math.round(request.durationSeconds))),
+    aspectRatio: request.aspectRatio ?? "",
+    audio: request.audio ?? "none",
+    dialogue: request.dialogue ?? "",
+    images: images.map((path) => {
+      try {
+        return createHash("sha256").update(readFileSync(path)).digest("hex");
+      } catch {
+        return basename(path);
+      }
+    })
+  });
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+/**
+ * 功能：远端任务日志所在目录（缺省 <cwd>/data/remote-tasks，可用 AIVIDEO_REMOTE_TASK_DIR 覆盖）。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function remoteTaskDir(): string {
+  return process.env.AIVIDEO_REMOTE_TASK_DIR || join(process.cwd(), "data", "remote-tasks");
+}
+
+/**
+ * 功能：读取某个任务指纹对应的已建任务记录；文件缺失或损坏返回 null。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function readRemoteTaskJournal(key: string): RemoteTaskJournal | null {
+  const file = join(remoteTaskDir(), `${key}.json`);
+  try {
+    if (!existsSync(file)) {
+      return null;
+    }
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as RemoteTaskJournal;
+    return typeof parsed.taskId === "string" && parsed.taskId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 功能：把新创建的远端任务 id 原子落盘（先写临时文件再 rename），用于进程重启后续跑同一任务。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function writeRemoteTaskJournal(key: string, taskId: string): void {
+  try {
+    const dir = remoteTaskDir();
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${key}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ taskId, createdAt: new Date().toISOString() } satisfies RemoteTaskJournal), "utf8");
+    renameSync(tmp, file);
+  } catch {
+    // 日志落盘失败不阻断生成（最多是重启后重跑一次）
+  }
+}
+
+/**
+ * 功能：任务成功取回视频（或终态失败）后清掉日志，避免指纹变化后反复命中旧记录。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function clearRemoteTaskJournal(key: string): void {
+  try {
+    rmSync(join(remoteTaskDir(), `${key}.json`), { force: true });
+  } catch {
+    // 忽略清理失败
+  }
 }
 
 /**
@@ -628,10 +712,19 @@ class ArkSeedanceVideoProvider extends RemoteApiKeyProvider implements VideoMode
       throw new Error(`Provider ${this.id} is missing baseURL, model, or API key.`);
     }
 
+    // 任务日志：按「模型 + 请求内容」记 taskId，同一个镜头再次发起时先续跑旧任务，
+    // 既不会因为进程重启丢掉已付费的任务，也不会重复建单再收一次钱。
+    const journalKey = remoteTaskKey(request);
+    const journal = readRemoteTaskJournal(journalKey);
     const videoBuffer = await withRetry(async () => {
-      const taskId = await this.createTask(request, apiKey);
+      const taskId = journal?.taskId ?? (await this.createTask(request, apiKey));
+      if (!journal?.taskId) {
+        writeRemoteTaskJournal(journalKey, taskId);
+      }
       const videoUrl = await this.pollTask(taskId, apiKey);
-      return this.downloadVideo(videoUrl);
+      const buffer = await this.downloadVideo(videoUrl);
+      clearRemoteTaskJournal(journalKey);
+      return buffer;
     }, 1); // retrying the whole create+poll cycle would double-bill; rely on per-shot title-card fallback instead
 
     mkdirSync(dirname(request.outputPath), { recursive: true });
@@ -1377,6 +1470,79 @@ export function registerMusicProvider(type: string, factory: ProviderFactory<Mus
  */
 export function registerVisionProvider(type: string, factory: ProviderFactory<VisionModelProvider>): void {
   visionProviderRegistry.set(type, factory);
+}
+
+/**
+ * 功能：按能力名把工厂登记进对应注册表（插件宿主用同一入口注册 text/image/video/speech/music/vision）。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+export function registerProviderFactory(
+  capability: ProviderCapability,
+  type: string,
+  factory: (id: string, config: ProviderConfig) => unknown
+): void {
+  switch (capability) {
+    case "text":
+      textProviderRegistry.set(type, factory as ProviderFactory<TextModelProvider>);
+      break;
+    case "image":
+      imageProviderRegistry.set(type, factory as ProviderFactory<ImageModelProvider>);
+      break;
+    case "video":
+      videoProviderRegistry.set(type, factory as ProviderFactory<VideoModelProvider>);
+      break;
+    case "speech":
+      speechProviderRegistry.set(type, factory as ProviderFactory<SpeechProvider>);
+      break;
+    case "music":
+      musicProviderRegistry.set(type, factory as ProviderFactory<MusicProvider>);
+      break;
+    case "vision":
+      visionProviderRegistry.set(type, factory as ProviderFactory<VisionModelProvider>);
+      break;
+    default:
+      throw new Error(`未知的 provider 能力：${String(capability)}`);
+  }
+}
+
+/**
+ * 功能：查询某能力下是否已登记某个 provider type（插件卸载时按此判断能否移除）。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+export function hasProviderFactory(capability: ProviderCapability, type: string): boolean {
+  const registry = registryFor(capability);
+  return registry.has(type);
+}
+
+/**
+ * 功能：移除某能力的 provider type 登记（插件卸载/重载时回收）。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+export function unregisterProviderFactory(capability: ProviderCapability, type: string): void {
+  registryFor(capability).delete(type);
+}
+
+/**
+ * 功能：按能力取对应的注册表（六选一）。
+ * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
+ */
+function registryFor(capability: ProviderCapability): Map<string, ProviderFactory<never>> {
+  switch (capability) {
+    case "text":
+      return textProviderRegistry as unknown as Map<string, ProviderFactory<never>>;
+    case "image":
+      return imageProviderRegistry as unknown as Map<string, ProviderFactory<never>>;
+    case "video":
+      return videoProviderRegistry as unknown as Map<string, ProviderFactory<never>>;
+    case "speech":
+      return speechProviderRegistry as unknown as Map<string, ProviderFactory<never>>;
+    case "music":
+      return musicProviderRegistry as unknown as Map<string, ProviderFactory<never>>;
+    case "vision":
+      return visionProviderRegistry as unknown as Map<string, ProviderFactory<never>>;
+    default:
+      throw new Error(`未知的 provider 能力：${String(capability)}`);
+  }
 }
 
 /**

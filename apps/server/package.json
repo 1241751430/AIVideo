@@ -18,6 +18,7 @@
   "dependencies": {
     "@aivideo/core": "workspace:*",
     "@aivideo/graph": "workspace:*",
+    "@aivideo/node-sdk": "workspace:*",
     "@aivideo/plugin-host": "workspace:*",
     "@aivideo/plugins-core": "workspace:*",
     "@aivideo/providers": "workspace:*",

@@ -110,7 +110,13 @@ export default function HomePage({ onOpen, onRun, refreshKey }: HomeProps) {
               <div className="row">
                 <h3>{item.name}</h3>
                 <div className="spacer" />
-                {item.builtin ? <span className="badge info">内置</span> : <span className="badge">自定义</span>}
+                {item.builtin && item.pluginId ? (
+                  <span className="badge info" title={`来自插件 ${item.pluginId}`}>插件模板</span>
+                ) : item.builtin ? (
+                  <span className="badge info">内置</span>
+                ) : (
+                  <span className="badge">自定义</span>
+                )}
               </div>
               <div className="muted" style={{ minHeight: 36 }}>
                 {item.description ?? "—"}

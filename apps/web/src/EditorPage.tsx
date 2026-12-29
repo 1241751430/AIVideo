@@ -126,7 +126,9 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
   const [runId, setRunId] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<string>("idle");
   const [guided, setGuided] = useState(false);
-  const [pendingReview, setPendingReview] = useState<{ nodeId: string; title?: string } | null>(null);
+  /** 分步确认：按到达顺序等待确认的节点列表（与后端队列对应，队首即当前待放行节点）。 */
+  const [pendingReviews, setPendingReviews] = useState<Array<{ nodeId: string; title?: string }>>([]);
+  const pendingReview = pendingReviews[0] ?? null;
   const [logs, setLogs] = useState<RunLogLine[]>([]);
   const [nodeStates, setNodeStates] = useState<Record<string, { status: string; cached?: boolean; error?: string; output?: Record<string, unknown> }>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -134,6 +136,8 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
   const dragRef = useRef<string | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  /** 当前 run 的详情刷新函数（startRun 内建立；确认放行后用它把队首刷新为下一个等待节点）。 */
+  const refreshRunRef = useRef<() => void>(() => undefined);
 
   /** 参数变更回调：改草稿中的节点 values 并重建画布节点数据。 */
   const handleValueChange = useCallback((nodeId: string, key: string, value: unknown) => {
@@ -156,7 +160,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     setDiagnostics([]);
     setRunId(null);
     setRunStatus("idle");
-    setPendingReview(null);
+    setPendingReviews([]);
     setLogs([]);
     setNodeStates({});
     setDirty(false);
@@ -429,8 +433,8 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     if (!workflow) {
       return;
     }
-    if (workflow.id.startsWith("builtin.")) {
-      // 内置工作流不可修改：另存为新的用户工作流
+    if (workflow.builtin || workflow.id.startsWith("builtin.")) {
+      // 内置/插件模板不可修改：另存为新的用户工作流
       const saved = await api.saveWorkflowAsNew({ ...workflow, name: `${workflow.name}（副本）` });
       setWorkflow(saved.workflow);
       setDirty(false);
@@ -462,7 +466,8 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     }
     setLogs([]);
     setNodeStates({});
-    setPendingReview(null);
+    setPendingReviews([]);
+    refreshRunRef.current = () => undefined;
     unsubscribeRef.current?.();
     try {
       const result = await api.createRun({
@@ -480,7 +485,17 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
           .run(id)
           .then((detail) => {
             setRunStatus(detail.status);
-            setPendingReview(detail.pendingReviewNode ? { nodeId: detail.pendingReviewNode } : null);
+            // 后端只暴露队首等待确认节点；追问时若仍是同一个节点而本地队列已空，就放回队首。
+            setPendingReviews((prev) => {
+              const head = detail.pendingReviewNode;
+              if (!head) {
+                return [];
+              }
+              if (prev.length > 0 && prev[0]!.nodeId === head) {
+                return prev;
+              }
+              return [{ nodeId: head }, ...prev.filter((item) => item.nodeId !== head)];
+            });
             const next: typeof nodeStates = {};
             for (const exec of detail.executions) {
               next[exec.nodeId] = {
@@ -494,14 +509,15 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
           })
           .catch(() => undefined);
       };
+      refreshRunRef.current = refresh;
       refresh();
       unsubscribeRef.current = subscribeRunEvents(id, (event: RunEvent) => {
-        handleRunEvent(event, setLogs, setNodeStates, setRunStatus, setPendingReview, refresh);
+        handleRunEvent(event, setLogs, setNodeStates, setRunStatus, setPendingReviews, refresh);
       });
     } catch (error) {
       toast(`提交失败：${(error as Error).message}`, "err");
     }
-  }, [workflow, validate, dirty, save, showQuick, quickValues, toast]);
+  }, [workflow, validate, dirty, save, showQuick, quickValues, guided, toast]);
 
   const cancelRun = useCallback(async () => {
     if (!runId) {
@@ -509,7 +525,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
     }
     try {
       await api.cancelRun(runId);
-      setPendingReview(null);
+      setPendingReviews([]);
       toast("已请求取消", "ok");
     } catch (error) {
       toast(`取消失败：${(error as Error).message}`, "err");
@@ -523,8 +539,10 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
       }
       try {
         await api.confirmRun(runId, approved);
-        setPendingReview(null);
+        // 放行/拒绝的是队首；移出后若还有排队节点，刷新详情把下一个（后端队列里的新队首）顶上来。
+        setPendingReviews((prev) => prev.slice(1));
         toast(approved ? "已放行，继续执行" : "已拒绝该节点", "ok");
+        refreshRunRef.current();
       } catch (error) {
         toast(`确认失败：${(error as Error).message}`, "err");
       }
@@ -629,7 +647,7 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
               setDirty(true);
             }}
           />
-          {workflow.id.startsWith("builtin.") && <span className="badge">内置模板</span>}
+          {(workflow.builtin || workflow.id.startsWith("builtin.")) && <span className="badge">模板</span>}
           {dirty && <span className="badge warn">未保存</span>}
           <button className="btn sm" onClick={() => void validate()} title="校验节点类型/端口/类型/环路">
             校验
@@ -772,7 +790,10 @@ function EditorInner({ workflowId, nodes, onSaved, onOpenRun }: EditorProps) {
             <div className="spacer" />
             {pendingReview && (
               <span className="row" style={{ gap: 6 }}>
-                <span className="badge warn">等待确认：{pendingReview.nodeId}</span>
+                <span className="badge warn">
+                  等待确认：{pendingReview.title ?? pendingReview.nodeId}
+                  {pendingReviews.length > 1 ? `（还有 ${pendingReviews.length - 1} 个）` : ""}
+                </span>
                 <button className="btn sm primary" onClick={() => void confirmReview(true)}>
                   放行
                 </button>
@@ -931,7 +952,7 @@ function handleRunEvent(
   setLogs: React.Dispatch<React.SetStateAction<RunLogLine[]>>,
   setNodeStates: React.Dispatch<React.SetStateAction<Record<string, { status: string; cached?: boolean; error?: string; output?: Record<string, unknown> }>>>,
   setRunStatus: React.Dispatch<React.SetStateAction<string>>,
-  setPendingReview: React.Dispatch<React.SetStateAction<{ nodeId: string; title?: string } | null>>,
+  setPendingReviews: React.Dispatch<React.SetStateAction<Array<{ nodeId: string; title?: string }>>>,
   refresh: () => void
 ): void {
   const push = (line: RunLogLine): void => {
@@ -945,16 +966,20 @@ function handleRunEvent(
     case "node.review":
       if (event.nodeId) {
         setNodeStates((prev) => ({ ...prev, [event.nodeId!]: { ...(prev[event.nodeId!] ?? {}), status: "waiting" } }));
+        const nodeId = event.nodeId;
+        const title = event.title;
+        setPendingReviews((prev) => (prev.some((item) => item.nodeId === nodeId) ? prev : [...prev, { nodeId, ...(title ? { title } : {}) }]));
+      } else {
+        setPendingReviews((prev) => [...prev, { nodeId: "" }]);
       }
-      setPendingReview({ nodeId: event.nodeId ?? "", ...(event.title ? { title: event.title } : {}) });
       setRunStatus("waiting");
       push({ nodeId: event.nodeId, text: `等待人工确认：${event.title ?? event.nodeType ?? ""}`, kind: "dim" });
       break;
     case "node.started":
       if (event.nodeId) {
         setNodeStates((prev) => ({ ...prev, [event.nodeId!]: { ...(prev[event.nodeId!] ?? {}), status: "running" } }));
+        setPendingReviews((prev) => prev.filter((item) => item.nodeId !== event.nodeId));
       }
-      setPendingReview(null);
       push({ nodeId: event.nodeId, text: "开始执行", kind: "dim" });
       break;
     case "node.progress":
@@ -983,21 +1008,25 @@ function handleRunEvent(
     case "node.skipped":
       if (event.nodeId) {
         setNodeStates((prev) => ({ ...prev, [event.nodeId!]: { status: "skipped" } }));
+        setPendingReviews((prev) => prev.filter((item) => item.nodeId !== event.nodeId));
       }
       push({ nodeId: event.nodeId, text: `跳过：${event.reason ?? ""}`, kind: "dim" });
       break;
     case "run.finished":
       setRunStatus("done");
+      setPendingReviews([]);
       push({ text: "运行完成", kind: "ok" });
       refresh();
       break;
     case "run.failed":
       setRunStatus("failed");
+      setPendingReviews([]);
       push({ text: `运行失败：${event.error ?? ""}`, kind: "err" });
       refresh();
       break;
     case "run.cancelled":
       setRunStatus("cancelled");
+      setPendingReviews([]);
       push({ text: "运行已取消", kind: "dim" });
       refresh();
       break;

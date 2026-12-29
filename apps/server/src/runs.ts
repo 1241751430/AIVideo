@@ -360,9 +360,17 @@ export class RunService {
     }
     const failed = this.deps.db.all<{ node_id: string }>("SELECT node_id FROM node_executions WHERE run_id = ? AND status = 'failed'", runId);
     const forceList = failed.map((item) => item.node_id);
+    // 保留上一轮的运行参数（目标节点 / 分步确认），只换强制重跑的节点；此前把整段 target_json 当成 targetNodeIds 塞进新对象，重试后会丢掉 guided 且 targetNodeIds 变成套娃对象。
+    const previous = row.target_json
+      ? (JSON.parse(row.target_json) as { targetNodeIds?: string[]; guided?: boolean })
+      : {};
     this.deps.db.run(
       "UPDATE runs SET status = 'queued', error = NULL, finished_at = NULL, target_json = ? WHERE id = ?",
-      JSON.stringify({ targetNodeIds: row.target_json ? JSON.parse(row.target_json) : undefined, forceNodeIds: forceList }),
+      JSON.stringify({
+        ...(previous.targetNodeIds ? { targetNodeIds: previous.targetNodeIds } : {}),
+        ...(previous.guided ? { guided: previous.guided } : {}),
+        forceNodeIds: forceList
+      }),
       runId
     );
     this.queue.push(runId);

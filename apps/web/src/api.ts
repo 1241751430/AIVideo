@@ -77,6 +77,7 @@ export interface Workflow {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   groups?: Array<{ id: string; title: string; nodeIds: string[] }>;
+  builtin?: boolean;
 }
 
 export interface WorkflowListItem {
@@ -84,6 +85,7 @@ export interface WorkflowListItem {
   name: string;
   description?: string;
   builtin: boolean;
+  pluginId?: string;
   nodeCount: number;
   updatedAt: string;
 }
@@ -227,7 +229,7 @@ export const api = {
   workflows: () => request<{ workflows: WorkflowListItem[] }>("/api/workflows"),
   workflow: (id: string) => request<Workflow>(`/api/workflows/${encodeURIComponent(id)}`),
   saveWorkflow: (workflow: Workflow) =>
-    workflow.id && !workflow.id.startsWith("builtin.")
+    workflow.id && !workflow.builtin && !workflow.id.startsWith("builtin.")
       ? request<{ workflow: Workflow }>(`/api/workflows/${encodeURIComponent(workflow.id)}`, { method: "PUT", body: JSON.stringify(workflow) })
       : request<{ workflow: Workflow }>("/api/workflows", { method: "POST", body: JSON.stringify({ ...workflow, id: undefined }) }),
   saveWorkflowAsNew: (workflow: Workflow) =>
@@ -301,6 +303,7 @@ export function subscribeRunEvents(runId: string, onEvent: (event: RunEvent) => 
     "node.started",
     "node.progress",
     "node.log",
+    "node.review",
     "node.finished",
     "node.failed",
     "node.skipped"

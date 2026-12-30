@@ -13,7 +13,7 @@ import {
   loadConfig,
   loadDotEnv
 } from "@aivideo/core";
-import { createProviderSelection } from "@aivideo/providers";
+import { createProviderSelection, resolveOrchestratorProvider } from "@aivideo/providers";
 import type { ArtifactRef, NodeContext } from "@aivideo/graph";
 
 let cachedConfig: { root: string; config: AppConfig } | null = null;
@@ -46,6 +46,19 @@ export function invalidateConfigCache(): void {
  */
 export function providersFor(profile?: string): ProviderSelection {
   return createProviderSelection(appConfig(), profile);
+}
+
+/**
+ * 功能：取编排（agent 组装工作流）用文本模型：profile.orchestrator 优先，缺省回退 text。
+ * 调用方需检查 isRemote——local-rule-text 之类本地兜底无法胜任编排，应向用户明示配置降级而不是硬跑。
+ * @author zhangbaohong  @date 2026-12-30  @see https://github.com/1241751430/AIVideo.git
+ */
+export function orchestratorFor(profile?: string): { provider: ReturnType<typeof providersFor>["text"]; dedicated: boolean } | null {
+  const resolved = resolveOrchestratorProvider(appConfig(), profile);
+  if (!resolved) {
+    return null;
+  }
+  return { provider: resolved.provider, dedicated: resolved.dedicated };
 }
 
 /**

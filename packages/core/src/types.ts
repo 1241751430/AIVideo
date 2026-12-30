@@ -308,6 +308,8 @@ export interface ProviderConfig {
 
 export interface ProviderProfileConfig {
   text?: string;
+  /** 编排（agent 组装工作流）专用文本模型；缺省回退 text。编排对模型能力要求高，建议指向强模型。 */
+  orchestrator?: string;
   image?: string;
   video?: string;
   speech?: string;

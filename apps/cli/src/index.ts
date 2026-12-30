@@ -86,6 +86,7 @@ function printHelp(): void {
 
 用法：
   aivideo serve [--port 8787]                     启动平台服务（工作台 + API）
+  aivideo chat "需求描述" [--run] [--timeout 秒]   对话编排：agent 组装工作流并出提案；--run 放行并执行
   aivideo run <workflow.json|id> [--input n1.theme=...] [--profile p] [--guided] [--timeout 秒]
                                                   以无头方式跑一个工作流并等待完成（--guided 分步确认：每个节点执行前询问是否放行）
   aivideo validate <workflow.json>                校验工作流（节点类型/端口/类型/环路）
@@ -309,6 +310,66 @@ async function main(): Promise<void> {
         console.log(`成本：$${detail.costUsd.toFixed(4)}`);
       }
       if (status !== "done") {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (command === "chat") {
+      const prompt = positional.slice(1).join(" ").trim();
+      if (!prompt) {
+        throw new Error('缺少需求描述，例如：./aivideo chat "给防晒喷雾做条 15 秒抖音视频" [--run]');
+      }
+      const { ChatService } = (await import("@aivideo/server/chat")) as { ChatService: typeof import("@aivideo/server/chat").ChatService };
+      const chat = new ChatService(runtime);
+      const session = chat.createSession();
+      console.log(`会话已创建：${session.id}`);
+      console.log("正在编排工作流…（通常 5–20 秒）");
+      const turn = await chat.sendMessage(session.id, prompt);
+      console.log(`\n${turn.reply}`);
+      if (turn.action === "clarify" || turn.question) {
+        console.log(`\n追问：${turn.question ?? ""}`);
+        return;
+      }
+      if (turn.workflow) {
+        const estimate = turn.proposal;
+        console.log(`\n提案：${turn.workflow.name ?? "未命名"}（${estimate?.total ?? turn.workflow.nodes.length} 节点 / ${turn.workflow.edges.length} 连线）`);
+        if (estimate) {
+          console.log(`  复用预估：${estimate.unchanged}/${estimate.total} 可复用，重跑 ${estimate.rerun} 个`);
+          for (const item of estimate.rerunRemote) {
+            console.log(`  付费节点：${item.title}（${item.type}）`);
+          }
+        }
+        if (turn.action === "patch") {
+          console.log(`  （增量修改：未改动节点将命中缓存）`);
+        }
+        if (flags.run === true) {
+          const accepted = chat.accept(session.id, { run: true });
+          console.log(`\n已放行并保存：${accepted.workflowId}`);
+          if (accepted.runId) {
+            const timeoutMs = (Number(flags.timeout) || 1800) * 1000;
+            console.log(`运行已创建：${accepted.runId}`);
+            const status = await waitForRun(runtime, accepted.runId, timeoutMs);
+            console.log(`运行结束：${status}`);
+            const detail = runtime.runs.getRunDetail(accepted.runId) as {
+              executions?: Array<{ nodeId: string; nodeType: string; status: string; error?: string }>;
+              costUsd?: number;
+              error?: string;
+            };
+            for (const exec of detail.executions ?? []) {
+              console.log(`  ${exec.status.padEnd(8)} ${exec.nodeId} ${exec.nodeType}${exec.error ? `  ✗ ${exec.error}` : ""}`);
+            }
+            if (detail.costUsd) {
+              console.log(`成本：$${detail.costUsd.toFixed(4)}`);
+            }
+            if (status !== "done") {
+              process.exitCode = 1;
+            }
+          }
+        } else {
+          console.log("\n未放行（加 --run 直接保存并执行，或在工作台「聊天」页查看提案）");
+        }
+      } else {
         process.exitCode = 1;
       }
       return;

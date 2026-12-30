@@ -7,6 +7,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { api, type NodeDefinition } from "./api";
+import ChatPage from "./ChatPage";
 import EditorPage from "./EditorPage";
 import HomePage from "./HomePage";
 import PluginsPage from "./PluginsPage";
@@ -14,10 +15,10 @@ import RunsPage from "./RunsPage";
 import SettingsPage from "./SettingsPage";
 import { ToastProvider } from "./ui";
 
-type Page = "home" | "editor" | "runs" | "plugins" | "settings";
+type Page = "home" | "editor" | "runs" | "plugins" | "settings" | "chat";
 
 /**
- * 功能：解析 hash 路由：#/editor/<workflowId>、#/runs/<runId>、#/plugins、#/settings、默认 home。
+ * 功能：解析 hash 路由：#/editor/<workflowId>、#/runs/<runId>、#/chat[/<sessionId>]、#/plugins、#/settings、默认 home。
  * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
  */
 function parseHash(): { page: Page; id: string | null } {
@@ -29,6 +30,8 @@ function parseHash(): { page: Page; id: string | null } {
       return { page: "editor", id };
     case "runs":
       return { page: "runs", id };
+    case "chat":
+      return { page: "chat", id };
     case "plugins":
       return { page: "plugins", id: null };
     case "settings":
@@ -87,6 +90,9 @@ function Shell() {
           <button className={route.page === "home" ? "active" : ""} onClick={() => navigate("#/")}>
             工作流
           </button>
+          <button className={route.page === "chat" ? "active" : ""} onClick={() => navigate("#/chat")}>
+            聊天
+          </button>
           <button className={route.page === "editor" ? "active" : ""} onClick={() => navigate(route.id ? `#/editor/${encodeURIComponent(route.id)}` : "#/")}>
             画布
           </button>
@@ -112,6 +118,14 @@ function Shell() {
           onOpen={(id) => navigate(id ? `#/editor/${encodeURIComponent(id)}` : "#/editor")}
           onRun={(runId) => navigate(`#/runs/${encodeURIComponent(runId)}`)}
           refreshKey={refreshKey}
+        />
+      )}
+      {route.page === "chat" && (
+        <ChatPage
+          sessionId={route.id}
+          onSelect={(id) => navigate(id ? `#/chat/${encodeURIComponent(id)}` : "#/chat")}
+          onOpenEditor={(workflowId) => navigate(`#/editor/${encodeURIComponent(workflowId)}`)}
+          onOpenRun={(runId) => navigate(`#/runs/${encodeURIComponent(runId)}`)}
         />
       )}
       {route.page === "editor" && (

@@ -183,6 +183,9 @@ providers:
     description: 火山引擎语音合成（语音技术控制台 appid + access token）
 
 profiles:
+  # 对话编排（工作台「聊天」页）用的模型：profile 里可加 orchestrator: <providerId>，
+  # 编排对模型能力要求高，建议指向各家最强文本模型；不填则回退 text，本地规则兜底无法编排。
+  # 例：  orchestrator: openai-text
   default:
     text: local-rule-text
     image: noop-image

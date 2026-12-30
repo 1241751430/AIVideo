@@ -197,6 +197,52 @@ export interface RunEvent {
   outputs?: Record<string, Record<string, unknown>>;
 }
 
+// ---------- 对话编排 ----------
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  workflow_id: string | null;
+  created_at: string;
+  messageCount?: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  session_id: string;
+  role: string;
+  content: string;
+  workflow_json: string | null;
+  diagnostics_json: string | null;
+  proposal_json: string | null;
+  /** 1 = 提案已被放行落库，不能再操作。 */
+  accepted?: number;
+  created_at: string;
+}
+
+/** 提案卡片的复用预估（服务端 diffWorkflows 产出）。 */
+export interface ChatProposal {
+  action: "create" | "patch";
+  estimate: {
+    total: number;
+    unchanged: number;
+    rerun: number;
+    rerunRemote: Array<{ nodeId: string; type: string; title: string }>;
+  };
+}
+
+export interface ChatTurnResponse {
+  sessionId: string;
+  messageId: string;
+  role: "assistant" | "error";
+  reply: string;
+  action?: "create" | "patch" | "clarify";
+  question?: string;
+  workflow?: Workflow;
+  proposal?: ChatProposal["estimate"];
+  diagnostics?: Diagnostic[];
+}
+
 /**
  * 功能：通用 JSON 请求封装：非 2xx 抛出带服务端 message 的错误。
  * @author zhangbaohong  @date 2026-12-28  @see https://github.com/1241751430/AIVideo.git
@@ -267,6 +313,16 @@ export const api = {
   costs: () =>
     request<{ totalUsd: number; byProvider: Array<Record<string, unknown>>; recent: Array<Record<string, unknown>> }>("/api/costs"),
   artifactUrl: (id: string) => `/api/artifacts/${encodeURIComponent(id)}/content`,
+  // ---------- 对话编排 ----------
+  chatSessions: () => request<{ sessions: ChatSession[] }>("/api/chat/sessions"),
+  chatSession: (id: string) => request<{ session: ChatSession; messages: ChatMessage[] }>(`/api/chat/sessions/${encodeURIComponent(id)}`),
+  createChatSession: (workflowId?: string) =>
+    request<{ session: ChatSession }>("/api/chat/sessions", { method: "POST", body: JSON.stringify(workflowId ? { workflowId } : {}) }),
+  chatSend: (id: string, text: string) =>
+    request<ChatTurnResponse>(`/api/chat/sessions/${encodeURIComponent(id)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  acceptChatProposal: (id: string, run: boolean) =>
+    request<{ workflowId: string; runId?: string }>(`/api/chat/sessions/${encodeURIComponent(id)}/accept`, { method: "POST", body: JSON.stringify({ run }) }),
+  deleteChatSession: (id: string) => request<{ ok: boolean }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   upload: async (file: File): Promise<ArtifactRef> => {
     const response = await fetch("/api/uploads", {
       method: "POST",

@@ -13,6 +13,7 @@ import { Hono } from "hono";
 import { loadConfig, loadDotEnv } from "@aivideo/core";
 import { PluginHost } from "@aivideo/plugin-host";
 import { CasStore } from "./artifacts.js";
+import { ChatService } from "./chat.js";
 import { Db } from "./db.js";
 import { NodeRegistry } from "./registry.js";
 import { apiRoutes } from "./routes.js";
@@ -68,9 +69,10 @@ async function bootstrap(): Promise<void> {
   workflows.syncPluginWorkflows(plugins.list());
   const registry = new NodeRegistry(plugins);
   const runs = new RunService({ cwd, db, cas, registry, workRoot: runWorkRoot(cwd) });
+  const chat = new ChatService({ db, workflows, runs, registry });
 
   const app = new Hono();
-  app.route("/api", apiRoutes({ cwd, db, cas, registry, runs, workflows, plugins }));
+  app.route("/api", apiRoutes({ cwd, db, cas, registry, runs, workflows, plugins, chat }));
 
   // 前端：优先 apps/web/dist（Vite 构建产物）；未构建时回退到最小占位页。
   const here = dirname(fileURLToPath(import.meta.url));

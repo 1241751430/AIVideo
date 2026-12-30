@@ -258,6 +258,7 @@ Bridge protocol (NDJSON over stdio, `PROTOCOL_VERSION = 1`): host → plugin `in
 | Command | Description |
 |---|---|
 | `./aivideo serve [--port 8787]` | start the workbench (browser + REST API + SSE) |
+| `./aivideo chat "request" [--run] [--timeout sec]` | chat orchestration: the agent assembles a workflow and prints a proposal (reuse estimate + paid nodes); `--run` accepts it and executes to completion |
 | `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--guided] [--timeout sec]` | run headless and wait; `--input` accepts `brief.theme=...`, `brief.durationSeconds=20`, `flag=true`; `--guided` pauses before each node and asks allow/reject in the terminal |
 | `./aivideo validate <workflow.json>` | validate types / ports / cycles / widget constraints |
 | `./aivideo node list [--q keyword]` | list all nodes (`$remote` = may call a remote model, `⇤OUT` = output node) |
@@ -277,6 +278,7 @@ The `./aivideo` script is a thin wrapper: it creates `.env`, builds on demand an
 After `./aivideo serve`, open `http://127.0.0.1:8787` — no login (see Boundaries):
 
 - **Workflow library**: template cards plus user workflows; create, import, delete, run.
+- **Chat** (hash route `#/chat`): conversational entry — describe the video you want; the agent assembles a workflow and presents it as a proposal card (node/edge counts, cache-reuse estimate, paid re-run list); nothing persists until you accept via "save & run / save / open in editor", and the accepted state is persisted server-side. The orchestrator model comes from the profile's `orchestrator` key (falls back to `text`; local rule-based fallback is explicitly blocked with a config hint). See `docs/agent-orchestrator-design.md`.
 - **Canvas editor** (`#/editor/<id>`): `@xyflow/react` canvas, node palette on the left (categories + search), custom nodes (colour-coded typed ports, inline widgets, media thumbnails, status badges), inspector on the right (values, description, outputs/preview). Validate, save, save-as (built-in and plugin templates are never overwritten — saving forks a copy), import/export JSON, the quick-create form (derived from the `core.input.brief` node; its `images` field is a reference-image upload widget), "run to this node" (executes only the selection and its ancestors), "step confirm" (pauses before each node, allow/reject in the run panel), cancel; a bottom run panel shows node status, progress and logs live (SSE with reconnect backfill).
 - **Runs** (`#/runs/<id>`): history on the left, per-node timeline on the right (cache hits, cost, errors, artifact lightbox/download, live log); runs in step-confirm mode show "waiting for review" with allow/reject buttons.
 - **Plugins** (`#/plugins`): install, enable/disable, reload, remove; each plugin lists its nodes.
@@ -312,7 +314,9 @@ BGM library: drop tracks into `assets/bgm-library/` (the directory and its READM
 
 ## API summary
 
-`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`, `GET|PUT|DELETE /api/workflows/:id`, `POST /api/workflows/validate|import`, `GET /api/workflows/:id/export` · `GET|POST /api/runs` (body may carry `guided: true`), `GET /api/runs/:id`, `GET /api/runs/:id/events` (SSE), `POST /api/runs/:id/cancel|retry|confirm`, `DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]` (Range streaming), `POST /api/uploads` · `GET /api/plugins`, `POST /api/plugins/install`, `POST /api/plugins/:id/reload|toggle`, `DELETE /api/plugins/:id` · `GET /api/providers`, `POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
+`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`, `GET|PUT|DELETE /api/workflows/:id`, `POST /api/workflows/validate|import`, `GET /api/workflows/:id/export` · `GET|POST /api/runs` (body may carry `guided: true`), `GET /api/runs/:id`, `GET /api/runs/:id/events` (SSE), `POST /api/runs/:id/cancel|retry|confirm`, `DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]` (Range streaming), `POST /api/uploads` · `GET /api/plugins`, `POST /api/plugins/install`, `POST /api/plugins/:id/reload|toggle`, `DELETE /api/plugins/:id` · `GET /api/providers`, `POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs` · `GET|POST /api/chat/sessions`, `GET /api/chat/sessions/:id`, `POST /api/chat/sessions/:id/messages` (chat orchestration: the agent assembles workflows, proposals require explicit accept), `POST /api/chat/sessions/:id/accept`, `DELETE /api/chat/sessions/:id`
+
+> Chat orchestration (agent layer) design and protocol: [`docs/agent-orchestrator-design.md`](./docs/agent-orchestrator-design.md) — the orchestrator model comes from the profile's `orchestrator` key (falls back to `text`), outputs a full workflow JSON through a validation guard, and proposals are force-prefixed `user.chat.*` before persisting.
 
 ---
 

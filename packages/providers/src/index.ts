@@ -1593,6 +1593,29 @@ export function createProviderSelection(config: AppConfig, profileName?: string)
 }
 
 /**
+ * @author zhangbaohong  @date 2026-12-30  @see https://github.com/1241751430/AIVideo.git
+ * 功能：解析编排（agent 组装工作流）用的文本模型：profile.orchestrator 优先，缺省或不可实例化时回退 text。
+ * 编排对模型能力要求高，local-rule-text 之类本地兜底无法胜任，调用方需用 isRemote 自行拦截降级提示。
+ * @param config 全局应用配置
+ * @param profileName 配置档名称；缺省使用默认档
+ * @returns 文本模型实例与是否为编排专用配置；两项都未配置时返回 null
+ */
+export function resolveOrchestratorProvider(
+  config: AppConfig,
+  profileName?: string
+): { provider: TextModelProvider; dedicated: boolean } | null {
+  const profile = resolveProfile(config, profileName);
+  if (profile.orchestrator) {
+    const dedicated = instantiateFromRegistry(textProviderRegistry, config, profile.orchestrator, "orchestrator");
+    if (dedicated) {
+      return { provider: dedicated, dedicated: true };
+    }
+  }
+  const fallback = instantiateFromRegistry(textProviderRegistry, config, profile.text, "orchestrator");
+  return fallback ? { provider: fallback, dedicated: false } : null;
+}
+
+/**
  * @author zhangbaohong  @date 2026-09-17  @see https://github.com/1241751430/AIVideo.git
  * 功能：对 profile 选中的各能力提供者并发执行健康检查并汇总结果
  * @param config 全局应用配置

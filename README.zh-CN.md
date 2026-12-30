@@ -258,6 +258,7 @@ def reverse_text(inputs, values, context):
 | 命令 | 说明 |
 |---|---|
 | `./aivideo serve [--port 8787]` | 启动平台工作台（浏览器 + REST API + SSE） |
+| `./aivideo chat "需求描述" [--run] [--timeout 秒]` | 对话编排：agent 组装工作流并出提案（复用预估 + 付费节点清单）；`--run` 放行并执行到完成 |
 | `./aivideo run <workflow.json\|id> [--input n.field=val] [--profile p] [--guided] [--timeout 秒]` | 无头执行并等待完成；`--input` 支持 `brief.theme=...`、`brief.durationSeconds=20`、`flag=true`；`--guided` 分步确认（每个节点执行前在终端询问放行/拒绝） |
 | `./aivideo validate <workflow.json>` | 校验类型 / 端口 / 环路 / 参数约束 |
 | `./aivideo node list [--q 关键字]` | 列出全部节点（`$remote` 标可能产生远端调用，`⇤OUT` 标输出节点） |
@@ -277,6 +278,7 @@ def reverse_text(inputs, values, context):
 `./aivideo serve` 后打开 `http://127.0.0.1:8787`，无登录（见「边界」）：
 
 - **工作流库**：内置模板卡片 + 用户工作流；新建、导入、删除、一键运行。
+- **聊天**（hash 路由 `#/chat`）：对话式出片入口——用自然语言描述需求，agent 编排工作流并以提案卡片呈现（节点/连线数、缓存复用预估、付费重跑节点清单）；「保存并运行 / 保存 / 去画布查看」放行后才落库执行，放行状态服务端持久化。编排模型取 profile 的 `orchestrator` 键（缺省回退 text；本地规则兜底会明确拦截并提示配置）。设计见 `docs/agent-orchestrator-design.md`。
 - **画布编辑器**（hash 路由 `#/editor/<id>`）：`@xyflow/react` 节点画布，左侧节点面板（分类 + 搜索）、自定义节点（类型着色端口、内联 widget、媒体缩略图、状态徽标）、右侧检查器（参数、说明、输出值/预览）。支持校验、保存、另存（内置模板/插件模板不可覆盖，保存自动另存副本）、导入/导出 JSON、快捷出片表单（由 `core.input.brief` 节点派生，其中 `images` 参数是参考图上传控件）、「运行到此处」（只跑选中节点及其上游）、「分步确认」（每个节点执行前暂停，在运行面板放行/拒绝）、取消；底部运行面板实时显示节点状态、进度与日志（SSE + 断线补拉）。
 - **运行记录**（`#/runs/<id>`）：左侧历史、右侧逐节点时间线（缓存命中 / 成本 / 错误 / 产物灯箱和下载 / 实时日志）；分步确认的 run 显示「等待确认」与放行/拒绝按钮。
 - **插件**（`#/plugins`）：安装、启停、重载、卸载；列出每个插件提供的节点。
@@ -312,7 +314,9 @@ BGM 素材库：把曲目放进 `assets/bgm-library/`（目录与说明在仓库
 
 ## API 摘要
 
-`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`、`GET|PUT|DELETE /api/workflows/:id`、`POST /api/workflows/validate|import`、`GET /api/workflows/:id/export` · `GET|POST /api/runs`（body 可带 `guided: true`）、`GET /api/runs/:id`、`GET /api/runs/:id/events`（SSE）、`POST /api/runs/:id/cancel|retry|confirm`、`DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]`（Range 流）、`POST /api/uploads` · `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/:id/reload|toggle`、`DELETE /api/plugins/:id` · `GET /api/providers`、`POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs`
+`GET /api/healthz` · `GET /api/nodes[/:type]` · `GET|POST /api/workflows`、`GET|PUT|DELETE /api/workflows/:id`、`POST /api/workflows/validate|import`、`GET /api/workflows/:id/export` · `GET|POST /api/runs`（body 可带 `guided: true`）、`GET /api/runs/:id`、`GET /api/runs/:id/events`（SSE）、`POST /api/runs/:id/cancel|retry|confirm`、`DELETE /api/runs/:id` · `GET /api/artifacts/:id[/content]`（Range 流）、`POST /api/uploads` · `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/:id/reload|toggle`、`DELETE /api/plugins/:id` · `GET /api/providers`、`POST /api/providers/test|secrets` · `GET|PUT /api/settings` · `GET /api/costs` · `GET|POST /api/chat/sessions`、`GET /api/chat/sessions/:id`、`POST /api/chat/sessions/:id/messages`（对话编排：agent 组装工作流，提案先出后放行）、`POST /api/chat/sessions/:id/accept`、`DELETE /api/chat/sessions/:id`
+
+> 对话编排（agent 层）的设计与协议见 [`docs/agent-orchestrator-design.md`](./docs/agent-orchestrator-design.md)：编排模型取 profile 的 `orchestrator` 键（缺省回退 text），输出完整工作流 JSON 过校验护栏，提案落库前强制 `user.chat.*` 前缀。
 
 ---
 

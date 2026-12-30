@@ -211,5 +211,34 @@ const MIGRATIONS: Array<{ name: string; sql: string }> = [
 ALTER TABLE workflows ADD COLUMN plugin_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_workflows_plugin ON workflows(plugin_id);
 `
+  },
+  {
+    name: "chat",
+    sql: `
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  workflow_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  workflow_json TEXT,
+  diagnostics_json TEXT,
+  proposal_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
+`
+  },
+  {
+    name: "chat_messages.accepted",
+    sql: `
+ALTER TABLE chat_messages ADD COLUMN accepted INTEGER DEFAULT 0;
+`
   }
 ];

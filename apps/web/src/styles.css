@@ -792,3 +792,45 @@ a {
 .ref-thumb { position: relative; width: 54px; height: 54px; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); background: var(--bg-2); }
 .ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .ref-remove { position: absolute; top: 1px; right: 1px; width: 16px; height: 16px; border-radius: 50%; border: none; background: rgba(0,0,0,.65); color: #fff; font-size: 12px; line-height: 1; cursor: pointer; }
+
+/* ---------- 对话编排页 ---------- */
+.chat-layout { display: flex; height: calc(100% - 48px); min-height: 0; }
+.chat-sidebar { width: 240px; flex-shrink: 0; border-right: 1px solid var(--line); background: var(--bg-1); padding: 12px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.chat-session-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.chat-session-item { position: relative; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line-soft); background: var(--bg-2); cursor: pointer; }
+.chat-session-item:hover { border-color: var(--line); }
+.chat-session-item.active { border-color: var(--accent); background: rgba(79, 156, 249, 0.08); }
+.chat-session-title { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 16px; }
+.chat-session-meta { color: var(--text-2); font-size: 11px; }
+.chat-session-delete { position: absolute; top: 6px; right: 6px; width: 18px; height: 18px; border: none; border-radius: 50%; background: transparent; color: var(--text-2); font-size: 13px; line-height: 1; cursor: pointer; }
+.chat-session-delete:hover { background: var(--bg-3); color: var(--err); }
+.chat-empty-hint { color: var(--text-2); font-size: 12px; text-align: center; padding: 16px 0; }
+
+.chat-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.chat-messages { flex: 1; overflow-y: auto; padding: 20px 24px 8px; display: flex; flex-direction: column; gap: 12px; }
+.chat-messages > .bubble { max-width: min(720px, 86%); }
+
+.bubble { padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
+.bubble.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+.bubble.assistant { align-self: flex-start; background: var(--bg-2); border: 1px solid var(--line-soft); border-bottom-left-radius: 4px; }
+.bubble.error { align-self: flex-start; background: rgba(248, 113, 113, 0.08); border: 1px solid rgba(248, 113, 113, 0.35); color: var(--text-0); }
+.bubble.pending { color: var(--text-2); border-style: dashed; }
+.chat-diagnostics { margin: 8px 0 0; padding-left: 18px; color: var(--text-1); font-size: 12px; }
+
+.chat-welcome { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; }
+.chat-welcome h2 { margin: 0; font-size: 18px; }
+.chat-welcome p { margin: 0; color: var(--text-1); }
+.chat-examples { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; width: min(420px, 100%); }
+
+.chat-input-bar { display: flex; gap: 10px; padding: 12px 24px 16px; border-top: 1px solid var(--line-soft); background: var(--bg-1); align-items: flex-end; }
+.chat-input { flex: 1; resize: none; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; color: var(--text-0); font: inherit; }
+.chat-input:focus { outline: none; border-color: var(--accent); }
+.chat-send { padding: 10px 22px; }
+
+.proposal-card { align-self: flex-start; max-width: min(720px, 90%); background: var(--bg-2); border: 1px solid var(--accent); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.proposal-card.stale { opacity: 0.55; border-color: var(--line); }
+.proposal-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.chat-meta { color: var(--text-2); font-size: 12px; }
+.proposal-reuse { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.proposal-remote { margin: 0; padding-left: 18px; color: var(--text-1); font-size: 12px; }
+.proposal-actions { display: flex; gap: 8px; flex-wrap: wrap; }

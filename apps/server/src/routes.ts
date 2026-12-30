@@ -13,6 +13,7 @@ import { appConfig, invalidateConfigCache, profileEnvironment, providersFor } fr
 import { loadDotEnv } from "@aivideo/core";
 import { testProviders } from "@aivideo/providers";
 import { guessMime } from "./artifacts.js";
+import type { ChatService } from "./chat.js";
 import type { Db } from "./db.js";
 import type { CasStore } from "./artifacts.js";
 import type { NodeRegistry } from "./registry.js";
@@ -28,6 +29,7 @@ export interface ApiDeps {
   runs: RunService;
   workflows: WorkflowStore;
   plugins: PluginHost;
+  chat: ChatService;
 }
 
 /**
@@ -36,7 +38,45 @@ export interface ApiDeps {
  */
 export function apiRoutes(deps: ApiDeps): Hono {
   const api = new Hono();
-  const { db, cas, registry, runs, workflows, plugins } = deps;
+  const { db, cas, registry, runs, workflows, plugins, chat } = deps;
+
+  // ---------- 对话编排 ----------
+  api.get("/chat/sessions", (c) => c.json({ sessions: chat.listSessions() }));
+  api.post("/chat/sessions", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { workflowId?: string } | null;
+    try {
+      return c.json({ session: chat.createSession(body?.workflowId) }, 201);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
+  });
+  api.get("/chat/sessions/:id", (c) => {
+    const detail = chat.getSession(c.req.param("id"));
+    return detail ? c.json(detail) : c.json({ error: "session not found" }, 404);
+  });
+  api.post("/chat/sessions/:id/messages", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { text?: string } | null;
+    if (!body?.text) {
+      return c.json({ error: "missing text" }, 400);
+    }
+    try {
+      return c.json(await chat.sendMessage(c.req.param("id"), body.text));
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
+  });
+  api.post("/chat/sessions/:id/accept", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { run?: boolean } | null;
+    try {
+      return c.json(chat.accept(c.req.param("id"), { run: body?.run === true }));
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 409);
+    }
+  });
+  api.delete("/chat/sessions/:id", (c) => {
+    const ok = chat.deleteSession(c.req.param("id"));
+    return ok ? c.json({ ok: true }) : c.json({ error: "session not found" }, 404);
+  });
 
   // ---------- 健康 ----------
   api.get("/healthz", (c) =>
